@@ -172,6 +172,109 @@ class MetricsAndNewFeaturesTests(unittest.TestCase):
             self.assertEqual(gate_fail.returncode, 1)
             self.assertIn("p95 latency jump", gate_fail.stderr)
 
+    def test_describe_setup_ci_and_all_in_one_ci_runner(self):
+        manifest = json.loads(self._run_py("trajecta.py", "describe").stdout)
+        self.assertEqual(manifest["tool"], "trajecta")
+        self.assertIn("ci", manifest["commands"])
+        self.assertIn("setup-ci", manifest["commands"])
+        self.assertEqual(manifest["exit_codes"]["1"], "CI regression gate failed (score, failure rate, or p95 latency exceeded budget)")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            cfg_path = work / "trajecta.config.json"
+            self._run_py("trajecta.py", "--config", str(cfg_path), "init", "--skip-docker")
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["run"]["min_repetitions"] = 2
+            cfg["run"]["max_repetitions"] = 10
+            cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+            # setup-ci generates workflow YAML cleanly
+            wf_out = work / "wf.yml"
+            setup_res = json.loads(
+                self._run_py(
+                    "trajecta.py",
+                    "--config",
+                    str(cfg_path),
+                    "setup-ci",
+                    "--provider",
+                    "github",
+                    "--output",
+                    str(wf_out),
+                    "--suite",
+                    "sample",
+                    "--repetitions",
+                    "4",
+                ).stdout
+            )
+            self.assertTrue(setup_res["ok"])
+            self.assertIn("python trajecta.py", wf_out.read_text(encoding="utf-8"))
+
+            # All-in-one ci command: passing run produces HTML, JSON, comparison, dashboard
+            ds = work / "ds.jsonl"
+            ds.write_text(
+                json.dumps({"task_id": "t1", "category": "mathematics", "input": "2+2", "reference_answer": "#### 4"}) + "\n",
+                encoding="utf-8",
+            )
+            good_py = work / "good.py"
+            good_py.write_text("import json, sys\nsys.stdin.read()\nprint(json.dumps({'output': '4'}))\n", encoding="utf-8")
+            bad_py = work / "bad.py"
+            bad_py.write_text("import json, sys\nsys.stdin.read()\nprint(json.dumps({'output': '999'}))\n", encoding="utf-8")
+            good_ad = work / "good.json"
+            good_ad.write_text(json.dumps({"command": [sys.executable, str(good_py)]}), encoding="utf-8")
+            bad_ad = work / "bad.json"
+            bad_ad.write_text(json.dumps({"command": [sys.executable, str(bad_py)]}), encoding="utf-8")
+
+            rep_dir = work / "reports"
+            ci_pass = self._run_py(
+                "trajecta.py",
+                "--config",
+                str(cfg_path),
+                "ci",
+                "--suite",
+                "ci_suite",
+                "--dataset",
+                str(ds),
+                "--baseline-adapter",
+                str(good_ad),
+                "--candidate-adapter",
+                str(good_ad),
+                "--repetitions",
+                "2",
+                "--skip-docker",
+                "--skip-latency-gate",
+                "--output-dir",
+                str(rep_dir),
+            )
+            ci_pass_json = json.loads(ci_pass.stdout)
+            self.assertTrue(ci_pass_json["ok"])
+            self.assertTrue((rep_dir / "candidate.html").exists())
+            self.assertTrue((rep_dir / "compare.json").exists())
+            self.assertTrue((rep_dir / "dashboard.html").exists())
+
+            # Failing CI run exits 1 and automatically prints PASS -> FAIL diff to stderr
+            ci_fail = self._run_py(
+                "trajecta.py",
+                "--config",
+                str(cfg_path),
+                "ci",
+                "--suite",
+                "ci_suite",
+                "--baseline-adapter",
+                str(good_ad),
+                "--candidate-adapter",
+                str(bad_ad),
+                "--repetitions",
+                "2",
+                "--skip-docker",
+                "--skip-latency-gate",
+                "--output-dir",
+                str(rep_dir),
+                check=False,
+            )
+            self.assertEqual(ci_fail.returncode, 1)
+            self.assertIn("PASS -> FAIL", ci_fail.stderr)
+            self.assertIn("CI gate failed", ci_fail.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,10 +10,13 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import time
 from typing import Any
 import uuid
 
+from ci_gate import evaluate_ci_gate
+from ci_templates import build_agent_manifest, write_ci_template
 from components.docker_sandbox import DockerCodingExecutor, launch_sandbox
 from components.router import EvaluationRouter
 from config import DEFAULT_CONFIG_PATH, ensure_project_files, load_config, resolve_path
@@ -401,16 +404,14 @@ def command_init(args: argparse.Namespace) -> None:
     )
 
 
-def command_import(args: argparse.Namespace) -> None:
-    config = load_config(args.config)
-    db_path = resolve_db_path(args, config)
-    dataset = JsonlDataset(args.file)
+def _do_import(db_path: Path, suite: str, file_path: Path, replace: bool = False) -> dict[str, Any]:
+    dataset = JsonlDataset(file_path)
     try:
         records = list(dataset.load())
     except OSError as exc:
         fail(f"cannot read dataset: {exc}")
     except (json.JSONDecodeError, ValueError) as exc:
-        fail(f"invalid dataset {args.file}: {exc}")
+        fail(f"invalid dataset {file_path}: {exc}")
 
     data = [
         {
@@ -424,58 +425,74 @@ def command_import(args: argparse.Namespace) -> None:
 
     with db(db_path) as conn:
         init_schema(conn)
-        exists = conn.execute("SELECT 1 FROM suites WHERE name=?", (args.suite,)).fetchone()
-        if exists and not args.replace:
-            fail(f"suite already exists: {args.suite}; use --replace")
-        conn.execute("INSERT OR IGNORE INTO suites VALUES(?,?)", (args.suite, now()))
-        if args.replace:
-            conn.execute("DELETE FROM cases WHERE suite=?", (args.suite,))
+        exists = conn.execute("SELECT 1 FROM suites WHERE name=?", (suite,)).fetchone()
+        if exists and not replace:
+            fail(f"suite already exists: {suite}; use --replace")
+        conn.execute("INSERT OR IGNORE INTO suites VALUES(?,?)", (suite, now()))
+        if replace:
+            conn.execute("DELETE FROM cases WHERE suite=?", (suite,))
         conn.executemany(
             "INSERT INTO cases VALUES(?,?,?,?,?,?)",
-            [(args.suite, x["case_id"], x["input"], x["expected"], canon(x["metadata"]), now()) for x in data],
+            [(suite, x["case_id"], x["input"], x["expected"], canon(x["metadata"]), now()) for x in data],
         )
         conn.commit()
-    emit({"ok": True, "suite": args.suite, "cases": len(data), "dataset_sha256": sha(data)})
+    return {"ok": True, "suite": suite, "cases": len(data), "dataset_sha256": sha(data)}
 
 
-def command_run(args: argparse.Namespace) -> None:
+def command_import(args: argparse.Namespace) -> None:
     config = load_config(args.config)
+    db_path = resolve_db_path(args, config)
+    emit(_do_import(db_path, args.suite, args.file, replace=bool(args.replace)))
+
+
+def _do_run(
+    *,
+    config: dict[str, Any],
+    config_path: Path,
+    db_path: Path,
+    suite: str,
+    adapter_path: Path,
+    repetitions: int | None = None,
+    seed: int | None = None,
+    run_id: str | None = None,
+    judge_path: Path | None = None,
+    strict_stderr: bool = False,
+    fail_fast: bool = False,
+) -> tuple[bool, str, dict[str, Any]]:
     run_cfg = config.get("run", {})
     adapter_cfg = config.get("adapter", {})
     min_reps = int(run_cfg.get("min_repetitions", 10))
     max_reps = int(run_cfg.get("max_repetitions", 50))
-    repetitions = args.repetitions if args.repetitions is not None else int(run_cfg.get("default_repetitions", min_reps))
-    if not min_reps <= repetitions <= max_reps:
+    reps = repetitions if repetitions is not None else int(run_cfg.get("default_repetitions", min_reps))
+    if not min_reps <= reps <= max_reps:
         fail(f"--repetitions must be between {min_reps} and {max_reps}")
 
-    seed = args.seed if args.seed is not None else int(run_cfg.get("default_seed", 0))
+    actual_seed = seed if seed is not None else int(run_cfg.get("default_seed", 0))
     default_timeout = float(adapter_cfg.get("default_timeout_seconds", 60))
-    adapter = load_adapter(args.adapter, default_timeout)
+    adapter = load_adapter(adapter_path, default_timeout)
 
-    strict_stderr = bool(
-        getattr(args, "strict_stderr", False)
+    use_strict_stderr = bool(
+        strict_stderr
         or adapter.get("strict_stderr", False)
         or adapter_cfg.get("require_clean_stderr", False)
     )
     require_zero_exit = bool(adapter.get("require_zero_exit", adapter_cfg.get("require_zero_exit", True)))
 
-    judge_path = _resolve_judge_path(args, config)
     judge_adapter = load_adapter(judge_path, default_timeout) if judge_path is not None else None
     judge_hash = sha(judge_adapter) if judge_adapter is not None else None
 
-    git_meta = capture_git_metadata(args.config.parent if args.config.parent.exists() else None)
+    git_meta = capture_git_metadata(config_path.parent if config_path.parent.exists() else None)
     git_dirty_int = None if git_meta["dirty"] is None else int(bool(git_meta["dirty"]))
 
-    db_path = resolve_db_path(args, config)
     with db(db_path) as conn:
         init_schema(conn)
-        data = load_cases(conn, args.suite)
+        data = load_cases(conn, suite)
         if not data:
-            fail(f"suite has no cases: {args.suite}")
+            fail(f"suite has no cases: {suite}")
 
-        run_id = args.run_id or str(uuid.uuid4())
+        actual_run_id = run_id or str(uuid.uuid4())
         current_rep = [0]
-        judge_fn = _build_judge_fn(judge_adapter, run_id, current_rep) if judge_adapter is not None else None
+        judge_fn = _build_judge_fn(judge_adapter, actual_run_id, current_rep) if judge_adapter is not None else None
         coding_executor = DockerCodingExecutor(config.get("docker", {}))
         router = EvaluationRouter(config, judge_fn=judge_fn, coding_executor=coding_executor)
 
@@ -500,14 +517,14 @@ def command_run(args: argparse.Namespace) -> None:
                 "INSERT INTO runs(run_id,suite,adapter_json,adapter_sha256,dataset_sha256,evaluator,repetitions,"
                 "seed,started_at,status,git_commit,git_branch,git_dirty) VALUES(?,?,?,?,?,?,?,?,?,'running',?,?,?)",
                 (
-                    run_id,
-                    args.suite,
+                    actual_run_id,
+                    suite,
                     canon(adapter),
                     sha(adapter),
                     dataset_hash,
                     run_evaluator,
-                    repetitions,
-                    seed,
+                    reps,
+                    actual_seed,
                     now(),
                     git_meta["commit"],
                     git_meta["branch"],
@@ -515,11 +532,11 @@ def command_run(args: argparse.Namespace) -> None:
                 ),
             )
         except sqlite3.IntegrityError:
-            fail(f"run id already exists: {run_id}")
+            fail(f"run id already exists: {actual_run_id}")
         conn.commit()
 
         stopped = False
-        for rep in range(repetitions):
+        for rep in range(reps):
             current_rep[0] = rep
             for case in data:
                 case_timeout = (case["metadata"] or {}).get("timeout_seconds")
@@ -529,12 +546,12 @@ def command_run(args: argparse.Namespace) -> None:
                         "case_id": case["case_id"],
                         "input": case["input"],
                         "metadata": case["metadata"],
-                        "run_id": run_id,
+                        "run_id": actual_run_id,
                         "repetition": rep,
-                        "seed": seed,
+                        "seed": actual_seed,
                     },
                     timeout_override=float(case_timeout) if case_timeout is not None else None,
-                    strict_stderr=strict_stderr,
+                    strict_stderr=use_strict_stderr,
                     require_zero_exit=require_zero_exit,
                 )
                 output = inv["output"]
@@ -567,7 +584,7 @@ def command_run(args: argparse.Namespace) -> None:
                         conn.execute(
                             "INSERT OR REPLACE INTO judgements VALUES(?,?,?,?,?,?,?,?)",
                             (
-                                run_id,
+                                actual_run_id,
                                 rep,
                                 case["case_id"],
                                 judge_hash,
@@ -581,7 +598,7 @@ def command_run(args: argparse.Namespace) -> None:
                 conn.execute(
                     "INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
-                        run_id,
+                        actual_run_id,
                         rep,
                         case["case_id"],
                         output,
@@ -597,7 +614,7 @@ def command_run(args: argparse.Namespace) -> None:
                     ),
                 )
                 conn.commit()
-                if error and args.fail_fast:
+                if error and fail_fast:
                     stopped = True
                     break
             if stopped:
@@ -605,12 +622,31 @@ def command_run(args: argparse.Namespace) -> None:
 
         conn.execute(
             "UPDATE runs SET status=?,completed_at=?,error=? WHERE run_id=?",
-            ("failed" if stopped else "completed", now(), "stopped after adapter failure" if stopped else None, run_id),
+            ("failed" if stopped else "completed", now(), "stopped after adapter failure" if stopped else None, actual_run_id),
         )
         conn.commit()
 
-    report = build_report(db_path, run_id, config=config)
-    emit({"ok": not stopped, "run_id": run_id, "report": report["summary"]})
+    report = build_report(db_path, actual_run_id, config=config)
+    return (not stopped), actual_run_id, report
+
+
+def command_run(args: argparse.Namespace) -> None:
+    config = load_config(args.config)
+    db_path = resolve_db_path(args, config)
+    ok, run_id, report = _do_run(
+        config=config,
+        config_path=args.config,
+        db_path=db_path,
+        suite=args.suite,
+        adapter_path=args.adapter,
+        repetitions=args.repetitions,
+        seed=args.seed,
+        run_id=args.run_id,
+        judge_path=_resolve_judge_path(args, config),
+        strict_stderr=bool(getattr(args, "strict_stderr", False)),
+        fail_fast=bool(args.fail_fast),
+    )
+    emit({"ok": ok, "run_id": run_id, "report": report["summary"]})
 
 
 def build_report(database: Path, run_id: str, config: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -871,23 +907,12 @@ def _trunc(text: str | None, limit: int) -> str:
     return clean[:limit] + "...[truncated]"
 
 
-def command_diff(args: argparse.Namespace) -> None:
-    config = load_config(args.config)
-    db_path = resolve_db_path(args, config)
-    with db(db_path) as conn:
-        init_schema(conn)
-        comp = _compute_comparison(conn, args.run_a, args.run_b, config)
-
-    if getattr(args, "json", False):
-        print(json.dumps(comp, ensure_ascii=False, indent=2, sort_keys=True))
-        return
-
+def _format_diff_text(run_a: str, run_b: str, comp: dict[str, Any], limit: int = 400) -> str:
     regressions = [c for c in comp["changes"] if c.get("flip") == "PASS -> FAIL" or c["direction"] == "regressed"]
     fixes = [c for c in comp["changes"] if c.get("flip") == "FAIL -> PASS" or c["direction"] == "improved"]
-    limit = int(getattr(args, "max_trace_chars", 400))
 
     lines = [
-        f"Trajecta Diff: {args.run_a} -> {args.run_b} (suite: {comp['suite']})",
+        f"Trajecta Diff: {run_a} -> {run_b} (suite: {comp['suite']})",
         f"Score: {comp['baseline_score']} -> {comp['candidate_score']} (delta={comp['score_delta']})",
         f"Latency p95: {comp['baseline_p95_ms']} ms -> {comp['candidate_p95_ms']} ms "
         f"(delta_pct={comp['latency_p95_delta_pct']})",
@@ -924,7 +949,185 @@ def command_diff(args: argparse.Namespace) -> None:
     if not regressions and not fixes:
         lines.append("No PASS/FAIL flips or score regressions detected.")
 
-    print("\n".join(lines))
+    return "\n".join(lines)
+
+
+def command_diff(args: argparse.Namespace) -> None:
+    config = load_config(args.config)
+    db_path = resolve_db_path(args, config)
+    with db(db_path) as conn:
+        init_schema(conn)
+        comp = _compute_comparison(conn, args.run_a, args.run_b, config)
+
+    if getattr(args, "json", False):
+        print(json.dumps(comp, ensure_ascii=False, indent=2, sort_keys=True))
+        return
+
+    print(_format_diff_text(args.run_a, args.run_b, comp, limit=int(getattr(args, "max_trace_chars", 400))))
+
+
+def command_describe(args: argparse.Namespace) -> None:
+    config = load_config(args.config)
+    emit(build_agent_manifest(config))
+
+
+def command_setup_ci(args: argparse.Namespace) -> None:
+    config = load_config(args.config)
+    run_cfg = config.get("run", {})
+    gate_cfg = config.get("ci_gate", {})
+    reps = args.repetitions if args.repetitions is not None else int(run_cfg.get("default_repetitions", 10))
+    max_reg = args.max_regression if args.max_regression is not None else float(gate_cfg.get("max_regression", 0.0))
+    cfg_p95 = gate_cfg.get("max_p95_latency_increase_pct")
+    max_p95 = (
+        args.max_p95_latency_increase_pct
+        if args.max_p95_latency_increase_pct is not None
+        else (None if cfg_p95 is None else float(cfg_p95))
+    )
+
+    written: list[str] = []
+    providers = ["github", "gitlab", "shell"] if args.provider == "all" else [args.provider]
+    for prov in providers:
+        out_path = args.output if (len(providers) == 1 and args.output is not None) else None
+        written_path = write_ci_template(
+            prov,
+            output_path=out_path,
+            suite=args.suite,
+            dataset=args.dataset,
+            baseline_adapter=args.baseline_adapter,
+            candidate_adapter=args.candidate_adapter,
+            repetitions=reps,
+            config_path=str(args.config),
+            strict_stderr=not args.no_strict_stderr,
+            skip_docker=not args.with_docker,
+            max_regression=max_reg,
+            max_p95_latency_increase_pct=max_p95,
+        )
+        written.append(str(written_path.resolve()))
+    emit({"ok": True, "provider": args.provider, "files": written})
+
+
+def command_ci(args: argparse.Namespace) -> None:
+    scaffold = ensure_project_files(config_path=args.config, include_examples=False)
+    config = scaffold["config"]
+    db_path = resolve_db_path(args, config)
+
+    docker_cfg = config.get("docker", {})
+    if bool(docker_cfg.get("launch_on_init", True)) and not args.skip_docker:
+        docker_status = launch_sandbox(docker_cfg, base_dir=args.config.parent, build=True)
+        if docker_cfg.get("require_docker", False) and not docker_status.get("running"):
+            fail(f"docker sandbox failed to launch: {docker_status.get('error')}")
+
+    with db(db_path) as conn:
+        init_schema(conn)
+
+    if args.dataset is not None:
+        _do_import(db_path, args.suite, args.dataset, replace=True)
+
+    judge_path = _resolve_judge_path(args, config)
+    baseline_id = args.baseline_run_id or f"ci-base-{uuid.uuid4().hex[:8]}"
+    candidate_id = args.candidate_run_id or f"ci-cand-{uuid.uuid4().hex[:8]}"
+
+    baseline_report = None
+    if args.baseline_adapter is not None:
+        _, baseline_id, baseline_report = _do_run(
+            config=config,
+            config_path=args.config,
+            db_path=db_path,
+            suite=args.suite,
+            adapter_path=args.baseline_adapter,
+            repetitions=args.repetitions,
+            seed=args.seed,
+            run_id=baseline_id,
+            judge_path=judge_path,
+            strict_stderr=bool(args.strict_stderr),
+            fail_fast=bool(args.fail_fast),
+        )
+    elif args.baseline_run_id is None:
+        fail("provide either --baseline-adapter or --baseline-run-id")
+
+    _, candidate_id, candidate_report = _do_run(
+        config=config,
+        config_path=args.config,
+        db_path=db_path,
+        suite=args.suite,
+        adapter_path=args.candidate_adapter,
+        repetitions=args.repetitions,
+        seed=args.seed,
+        run_id=candidate_id,
+        judge_path=judge_path,
+        strict_stderr=bool(args.strict_stderr),
+        fail_fast=bool(args.fail_fast),
+    )
+
+    out_dir: Path = args.output_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cand_html = out_dir / "candidate.html"
+    cand_json = out_dir / "candidate.json"
+    cand_html.write_text(render_run_report_html(candidate_report), encoding="utf-8")
+    cand_json.write_text(json.dumps(candidate_report, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if baseline_report is not None:
+        (out_dir / "baseline.html").write_text(render_run_report_html(baseline_report), encoding="utf-8")
+
+    with db(db_path) as conn:
+        comp = _compute_comparison(conn, baseline_id, candidate_id, config)
+        runs = [
+            dict(x)
+            for x in conn.execute(
+                "SELECT run_id,suite,evaluator,status,started_at,completed_at,repetitions,"
+                "dataset_sha256,git_commit,git_branch,git_dirty FROM runs ORDER BY started_at DESC"
+            )
+        ]
+
+    comp_path = out_dir / "compare.json"
+    comp_path.write_text(json.dumps(comp, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    dash_path = out_dir / "dashboard.html"
+    dash_path.write_text(render_dashboard_html(runs), encoding="utf-8")
+
+    gate_cfg = config.get("ci_gate", {})
+    max_regression = args.max_regression if args.max_regression is not None else float(gate_cfg.get("max_regression", 0.0))
+    max_fail_inc = (
+        args.max_failure_rate_increase
+        if args.max_failure_rate_increase is not None
+        else float(gate_cfg.get("max_failure_rate_increase", 0.0))
+    )
+    if args.skip_latency_gate:
+        max_p95_pct = None
+    elif args.max_p95_latency_increase_pct is not None:
+        max_p95_pct = args.max_p95_latency_increase_pct
+    else:
+        cfg_p95 = gate_cfg.get("max_p95_latency_increase_pct")
+        max_p95_pct = None if cfg_p95 is None else float(cfg_p95)
+
+    code, message = evaluate_ci_gate(
+        comp,
+        max_regression=max_regression,
+        max_failure_rate_increase=max_fail_inc,
+        max_p95_latency_increase_pct=max_p95_pct,
+    )
+
+    if code != 0:
+        print(_format_diff_text(baseline_id, candidate_id, comp), file=sys.stderr)
+        print(message, file=sys.stderr)
+
+    emit(
+        {
+            "ok": code == 0,
+            "gate_exit_code": code,
+            "gate_message": message,
+            "baseline_run_id": baseline_id,
+            "candidate_run_id": candidate_id,
+            "score_delta": comp["score_delta"],
+            "latency_p95_delta_pct": comp["latency_p95_delta_pct"],
+            "artifacts": {
+                "candidate_html": str(cand_html.resolve()),
+                "candidate_json": str(cand_json.resolve()),
+                "comparison_json": str(comp_path.resolve()),
+                "dashboard_html": str(dash_path.resolve()),
+            },
+        }
+    )
+    if code != 0:
+        raise SystemExit(code)
 
 
 def command_dashboard(args: argparse.Namespace) -> None:
@@ -1116,6 +1319,43 @@ def parser() -> argparse.ArgumentParser:
     x = sub.add_parser("trajectory", help="export raw agent outputs and recorded response metadata")
     x.add_argument("--run-id", required=True)
     x.set_defaults(handler=command_trajectory)
+
+    x = sub.add_parser("describe", help="emit machine-readable JSON manifest of schemas, commands, and CI setup")
+    x.set_defaults(handler=command_describe)
+
+    x = sub.add_parser("setup-ci", help="generate CI/CD pipeline configuration files (github, gitlab, shell)")
+    x.add_argument("--provider", choices=("github", "gitlab", "shell", "all"), default="github")
+    x.add_argument("--output", type=Path, default=None)
+    x.add_argument("--suite", default="sample")
+    x.add_argument("--dataset", default="examples/sample_dataset.jsonl")
+    x.add_argument("--baseline-adapter", default="examples/mock_agent.json")
+    x.add_argument("--candidate-adapter", default="examples/mock_agent.json")
+    x.add_argument("--repetitions", type=int, default=None)
+    x.add_argument("--max-regression", type=float, default=None)
+    x.add_argument("--max-p95-latency-increase-pct", type=float, default=None)
+    x.add_argument("--no-strict-stderr", action="store_true")
+    x.add_argument("--with-docker", action="store_true")
+    x.set_defaults(handler=command_setup_ci)
+
+    x = sub.add_parser("ci", help="all-in-one CI runner: import, baseline/candidate runs, HTML report, gate, and auto-diff")
+    x.add_argument("--suite", default="sample")
+    x.add_argument("--dataset", type=Path, default=None)
+    x.add_argument("--candidate-adapter", type=Path, required=True)
+    x.add_argument("--baseline-adapter", type=Path, default=None)
+    x.add_argument("--baseline-run-id", default=None)
+    x.add_argument("--candidate-run-id", default=None)
+    x.add_argument("--repetitions", type=int, default=None)
+    x.add_argument("--seed", type=int, default=None)
+    x.add_argument("--judge", type=Path, default=None)
+    x.add_argument("--strict-stderr", action="store_true")
+    x.add_argument("--fail-fast", action="store_true")
+    x.add_argument("--skip-docker", action="store_true")
+    x.add_argument("--output-dir", type=Path, default=Path("reports"))
+    x.add_argument("--max-regression", type=float, default=None)
+    x.add_argument("--max-failure-rate-increase", type=float, default=None)
+    x.add_argument("--max-p95-latency-increase-pct", type=float, default=None)
+    x.add_argument("--skip-latency-gate", action="store_true")
+    x.set_defaults(handler=command_ci)
 
     return p
 

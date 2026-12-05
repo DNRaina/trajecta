@@ -1,0 +1,45 @@
+name: Trajecta Agent Evaluation
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  trajecta-eval:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Initialize Trajecta workspace and starter mock agent
+        run: python trajecta.py init --skip-docker
+
+      - name: Run Trajecta CI evaluation and regression gate
+        run: |
+          python trajecta.py ci \
+            --suite sample \
+            --dataset examples/sample_dataset.jsonl \
+            --baseline-adapter examples/mock_agent.json \
+            --candidate-adapter examples/mock_agent.json \
+            --repetitions 10 \
+            --strict-stderr \
+            --skip-latency-gate \
+            --skip-docker \
+            --output-dir reports
+
+      - name: Upload Trajecta HTML report & comparison artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trajecta-reports
+          path: reports/

@@ -179,7 +179,10 @@ flowchart TD
 
 | Path | Purpose |
 | :--- | :--- |
+| [AGENTS.md](AGENTS.md) | Concise machine-friendly specification & setup playbook for AI coding agents. |
+| [.github/workflows/trajecta-eval.yml](.github/workflows/trajecta-eval.yml) | Ready-to-run GitHub Actions workflow uploading HTML reports as build artifacts. |
 | [trajecta.py](trajecta.py) / [pyproject.toml](pyproject.toml) | Convenience CLI entrypoint (`python trajecta.py ...` or `pip install -e .` for `trajecta`). |
+| [ci_templates.py](ci_templates.py) | Machine-readable capability manifest (`describe`) and CI/CD pipeline generators (`setup-ci`). |
 | [trajecta.config.json](trajecta.config.json) | Central configuration for DB path, repetition bounds, Docker sandbox, evaluation routing, stability/flakiness bands, benchmark sources, and CI gate defaults. |
 | [config.py](config.py) | Config loader, deep-merge defaults, and `init` scaffolding for `trajecta.config.json`, `Dockerfile`, and `examples/` mock agent. |
 | [metrics.py](metrics.py) | Stability (`pass@k`, `pass^k`, flakiness flagging), `p50`/`p95` latency percentiles, and Git metadata capture. |
@@ -311,6 +314,25 @@ python ci_gate.py \
   --comparison reports/compare.json \
   --max-regression 0.02 \
   --max-p95-latency-increase-pct 20
+```
+
+### 7. Automated Agent Discovery & One-Command CI/CD Setup
+```bash
+# Machine-readable JSON manifest of all commands, schemas, and exit codes
+python trajecta.py describe
+
+# Scaffold CI/CD pipeline templates (github, gitlab, shell, or all)
+python trajecta.py setup-ci --provider github --suite my_suite --dataset path/to/dataset.jsonl
+
+# Single-command CI runner (init + import + baseline/candidate + HTML report + gate + auto-diff on failure)
+python trajecta.py ci \
+  --suite my_suite \
+  --dataset path/to/dataset.jsonl \
+  --baseline-adapter path/to/baseline.json \
+  --candidate-adapter path/to/candidate.json \
+  --strict-stderr \
+  --skip-docker \
+  --output-dir reports
 ```
 
 `compare` classifies every paired `(repetition, case_id)` attempt into `passed`, `incorrect_answer`, `timeout`, `adapter_crash`, `invalid_adapter_response`, `adapter_not_found`, `adapter_error`, or `missing`, and outputs a `failure_transitions` count map alongside `score_delta`.

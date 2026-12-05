@@ -6,8 +6,35 @@ import argparse
 import json
 from pathlib import Path
 import sys
+from typing import Any
 
 from config import DEFAULT_CONFIG_PATH, load_config
+
+
+def evaluate_ci_gate(
+    data: dict[str, Any],
+    *,
+    max_regression: float = 0.0,
+    max_failure_rate_increase: float = 0.0,
+    max_p95_latency_increase_pct: float | None = None,
+) -> tuple[int, str]:
+    """Evaluate *data* against CI budgets and return (exit_code, message)."""
+    delta = data.get("score_delta")
+    if delta is None:
+        return 2, "CI gate: no comparable score delta"
+
+    fail_delta = data.get("failure_rate_delta")
+    if fail_delta is not None and fail_delta > max_failure_rate_increase:
+        return 1, f"CI gate failed: failure rate delta {fail_delta:.6f} exceeds {max_failure_rate_increase:.6f}"
+
+    p95_delta_pct = data.get("latency_p95_delta_pct")
+    if max_p95_latency_increase_pct is not None and p95_delta_pct is not None and p95_delta_pct > max_p95_latency_increase_pct:
+        return 1, f"CI gate failed: p95 latency jump {p95_delta_pct:.2f}% exceeds {max_p95_latency_increase_pct:.2f}%"
+
+    if delta < -max_regression:
+        return 1, f"CI gate failed: score delta {delta:.6f} is below {-max_regression:.6f}"
+
+    return 0, f"CI gate passed: score delta {delta:.6f}"
 
 
 def main() -> None:
@@ -35,35 +62,15 @@ def main() -> None:
     )
 
     data = json.loads(args.comparison.read_text(encoding="utf-8"))
-    delta = data.get("score_delta")
-    if delta is None:
-        print("CI gate: no comparable score delta", file=sys.stderr)
-        raise SystemExit(2)
-
-    fail_delta = data.get("failure_rate_delta")
-    if fail_delta is not None and fail_delta > max_fail_inc:
-        print(
-            f"CI gate failed: failure rate delta {fail_delta:.6f} exceeds {max_fail_inc:.6f}",
-            file=sys.stderr,
-        )
-        raise SystemExit(1)
-
-    p95_delta_pct = data.get("latency_p95_delta_pct")
-    if max_p95_inc_pct is not None and p95_delta_pct is not None and p95_delta_pct > max_p95_inc_pct:
-        print(
-            f"CI gate failed: p95 latency jump {p95_delta_pct:.2f}% exceeds {max_p95_inc_pct:.2f}%",
-            file=sys.stderr,
-        )
-        raise SystemExit(1)
-
-    if delta < -max_regression:
-        print(
-            f"CI gate failed: score delta {delta:.6f} is below {-max_regression:.6f}",
-            file=sys.stderr,
-        )
-        raise SystemExit(1)
-
-    print(f"CI gate passed: score delta {delta:.6f}")
+    code, message = evaluate_ci_gate(
+        data,
+        max_regression=max_regression,
+        max_failure_rate_increase=max_fail_inc,
+        max_p95_latency_increase_pct=max_p95_inc_pct,
+    )
+    stream = sys.stdout if code == 0 else sys.stderr
+    print(message, file=stream)
+    raise SystemExit(code)
 
 
 if __name__ == "__main__":
