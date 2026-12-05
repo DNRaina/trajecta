@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trajecta"
+version = "0.2.0"
+description = "Reproducible local evaluation harness, stability tracker, and CI regression gate for CLI agents."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+trajecta = "trajecta_eval:main"

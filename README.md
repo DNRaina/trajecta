@@ -96,7 +96,7 @@ erDiagram
         TEXT cases_json
         TEXT created_at
     }
-    runs {
+        runs {
         TEXT run_id PK
         TEXT suite FK
         TEXT adapter_json
@@ -109,6 +109,9 @@ erDiagram
         TEXT completed_at
         TEXT status
         TEXT error
+        TEXT git_commit
+        TEXT git_branch
+        INTEGER git_dirty
     }
     attempts {
         TEXT run_id PK,FK
@@ -120,6 +123,10 @@ erDiagram
         REAL duration_ms
         TEXT error
         TEXT response_metadata_json
+        INTEGER exit_code
+        TEXT stderr_text
+        TEXT stdout_text
+        TEXT stdin_json
     }
     judgements {
         TEXT run_id PK
@@ -172,13 +179,16 @@ flowchart TD
 
 | Path | Purpose |
 | :--- | :--- |
-| [trajecta.config.json](trajecta.config.json) | Central configuration for DB path, repetition bounds, Docker sandbox, evaluation routing, benchmark sources, and CI gate defaults. |
-| [config.py](config.py) | Config loader, deep-merge defaults, and `init` scaffolding for `trajecta.config.json` and `Dockerfile`. |
+| [trajecta.py](trajecta.py) / [pyproject.toml](pyproject.toml) | Convenience CLI entrypoint (`python trajecta.py ...` or `pip install -e .` for `trajecta`). |
+| [trajecta.config.json](trajecta.config.json) | Central configuration for DB path, repetition bounds, Docker sandbox, evaluation routing, stability/flakiness bands, benchmark sources, and CI gate defaults. |
+| [config.py](config.py) | Config loader, deep-merge defaults, and `init` scaffolding for `trajecta.config.json`, `Dockerfile`, and `examples/` mock agent. |
+| [metrics.py](metrics.py) | Stability (`pass@k`, `pass^k`, flakiness flagging), `p50`/`p95` latency percentiles, and Git metadata capture. |
+| [html_report.py](html_report.py) | Zero-dependency self-contained static HTML report and dashboard generator (inline CSS/JS). |
 | [Dockerfile](Dockerfile) | Non-root Python 3.10 slim sandbox container launched on `init` for isolated coding evaluation. |
-| [trajecta_eval.py](trajecta_eval.py) | Main SQLite-backed CLI (`init`, `import-dataset`, `run`, `report`, `compare`, `dashboard`, `judge`, `register-benchmark`, `benchmarks`, `trajectory`). |
+| [trajecta_eval.py](trajecta_eval.py) | Main SQLite-backed CLI (`init`, `import-dataset`, `run`, `report`, `compare`, `diff`, `dashboard`, `judge`, `register-benchmark`, `benchmarks`, `trajectory`). |
 | [initialize_benchmarks.py](initialize_benchmarks.py) | Downloads, normalizes, SHA-256 hashes, and registers benchmark sources configured in `trajecta.config.json`. |
 | [dataset_interface.py](dataset_interface.py) | `DatasetRecord`, `EvaluationDataset` ABC, and `JsonlDataset` adapter. |
-| [ci_gate.py](ci_gate.py) | CI regression gate consuming a `compare` JSON file and enforcing `--max-regression` and `--max-failure-rate-increase`. |
+| [ci_gate.py](ci_gate.py) | CI regression gate consuming a `compare` JSON file and enforcing `--max-regression`, `--max-failure-rate-increase`, and `--max-p95-latency-increase-pct`. |
 | [plugins/](plugins/) | `Evaluator` protocol (`base.py`), registry (`registry.py`), and evaluators (`math_numeric.py`, `bbh.py`, `humaneval.py`, `exact_text.py`). |
 | [components/](components/) | `EvaluationRouter` (`router.py`), `DockerCodingExecutor` (`docker_sandbox.py`), hybrid helpers (`hybrid.py`), and domain evaluators (`coding.py`, `math.py`, `reasoning.py`). |
 | [tests/](tests/) | Unit and end-to-end tests covering plugins, connectors, routing, Docker lifecycle, CLI, and CI gating. |
@@ -235,59 +245,72 @@ Each non-empty line in an imported `.jsonl` file accepts:
 
 Requires **Python 3.10+** (no third-party packages required).
 
-### 1. Initialize the config, Dockerfile, sandbox container, and database
+### 1. Initialize the config, Dockerfile, mock agent, and database (30-second quickstart)
 ```bash
-# Option A: Create/load trajecta.config.json, Dockerfile, launch Docker sandbox, and init SQLite DB
-python trajecta_eval.py init
+# Scaffolds trajecta.config.json, Dockerfile, examples/sample_dataset.jsonl,
+# examples/mock_agent.py, examples/mock_agent.json, and launches Docker sandbox
+python trajecta.py init --skip-docker
 
-# (Add --skip-docker if running without Docker daemon)
-python trajecta_eval.py init --skip-docker
+# Immediately run the built-in mock agent on the sample suite
+python trajecta.py import-dataset --suite sample --file examples/sample_dataset.jsonl
+python trajecta.py run --suite sample --adapter examples/mock_agent.json --run-id demo-1
 
-# Option B: Fetch, normalize, hash, and register benchmarks from trajecta.config.json
+# Or fetch, normalize, hash, and register GSM8K, HumanEval, and BBH
 python initialize_benchmarks.py
 ```
 
 ### 2. Import a custom JSONL suite
 ```bash
-python trajecta_eval.py import-dataset --suite my_suite --file path/to/dataset.jsonl
+python trajecta.py import-dataset --suite my_suite --file path/to/dataset.jsonl
 ```
 
-### 3. Run an evaluation (`10` to `50` repetitions)
+### 3. Run an evaluation (`--strict-stderr` & git-aware tagging)
 ```bash
-python trajecta_eval.py run \
+python trajecta.py run \
   --suite my_suite \
   --adapter path/to/adapter.json \
   --repetitions 10 \
   --seed 42 \
+  --strict-stderr \
   --run-id baseline-v1
 ```
+Each run automatically records `git rev-parse --short HEAD`, branch name, dirty-tree status, `pass@k`, `pass^k`, `40%–60%` flakiness flags, `p50`/`p95` latency, `exit_code`, and full `stdin`/`stdout`/`stderr` traces.
 
-### 4. Inspect reports, trajectories, and dashboard
+### 4. Inspect JSON or static HTML reports, trajectories, and dashboard
 ```bash
-# Write full JSON report (summary stats + per-repetition breakdown + attempts)
-python trajecta_eval.py report --run-id baseline-v1 --output reports/baseline-v1.json
+# Write self-contained static HTML report (inline CSS/JS, variance bars, expandable traces)
+python trajecta.py report --run-id baseline-v1 --output reports/baseline-v1.html
+
+# Write full JSON report (summary stats, pass@k/pass^k, per-case, per-repetition, attempts)
+python trajecta.py report --run-id baseline-v1 --output reports/baseline-v1.json
 
 # Export raw agent outputs and response metadata
-python trajecta_eval.py trajectory --run-id baseline-v1
+python trajecta.py trajectory --run-id baseline-v1
 
-# Generate local HTML dashboard
-python trajecta_eval.py dashboard --output reports/dashboard.html
+# Generate local HTML dashboard across all runs
+python trajecta.py dashboard --output reports/dashboard.html
 ```
 
 ### 5. Post-hoc LLM judging
 ```bash
-python trajecta_eval.py judge --run-id baseline-v1 --judge path/to/judge_adapter.json
+python trajecta.py judge --run-id baseline-v1 --judge path/to/judge_adapter.json
 ```
 
-### 6. Compare runs & enforce a CI regression gate
+### 6. Side-by-side diff & CI regression gate (score, failure rate, p95 latency)
 ```bash
-python trajecta_eval.py compare \
+# Terminal diff showing PASS -> FAIL regressions, FAIL -> PASS fixes, and exact stdin/stderr
+python trajecta.py diff baseline-v1 candidate-v2
+
+# Machine-readable comparison + CI gate (default 20% max p95 latency jump in config)
+python trajecta.py compare \
   --baseline baseline-v1 \
   --candidate candidate-v2 \
   --output reports/compare.json
 
-# Fails with exit code 1 if score_delta < -0.02 (or 2 if no comparable delta)
-python ci_gate.py --comparison reports/compare.json --max-regression 0.02
+python ci_gate.py \
+  --comparison reports/compare.json \
+  --max-regression 0.02 \
+  --max-p95-latency-increase-pct 20
 ```
 
 `compare` classifies every paired `(repetition, case_id)` attempt into `passed`, `incorrect_answer`, `timeout`, `adapter_crash`, `invalid_adapter_response`, `adapter_not_found`, `adapter_error`, or `missing`, and outputs a `failure_transitions` count map alongside `score_delta`.

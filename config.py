@@ -4,6 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 from pathlib import Path
+import sys
 from typing import Any
 
 DEFAULT_CONFIG_PATH = Path("trajecta.config.json")
@@ -24,11 +25,41 @@ USER trajecta
 CMD ["python", "-c", "import time; [time.sleep(3600) for _ in iter(int, 1)]"]
 """
 
+DEFAULT_SAMPLE_DATASET = (
+    '{"task_id": "sample_math_01", "category": "mathematics", "input": "What is 15 * 4?", "reference_answer": "#### 60"}\n'
+    '{"task_id": "sample_obj_01", "category": "objective", "input": "Is 17 a prime number? Answer Yes or No.", "reference_answer": "Yes"}\n'
+    '{"task_id": "sample_io_01", "category": "mathematics", "input": "Emit exact sequence: 1,2,3", "reference_answer": "1,2,3", "metadata": {"require_exact_io": true}}\n'
+)
+
+DEFAULT_MOCK_AGENT = """\
+#!/usr/bin/env python3
+\"\"\"Mock CLI agent for Trajecta quickstart.\"\"\"
+import json, sys
+
+req = json.loads(sys.stdin.read())
+cid = req["case_id"]
+answers = {"sample_math_01": "15 * 4 = 60. #### 60", "sample_io_01": "1,2,3"}
+if cid == "sample_obj_01":
+    out = "Yes" if (req["repetition"] + req["seed"]) % 2 == 0 else "No"
+else:
+    out = answers.get(cid, "unknown")
+print(json.dumps({"output": out, "model": "mock-v1"}))
+"""
+
+DEFAULT_MOCK_ADAPTER = {
+    "command": ["python", "examples/mock_agent.py"],
+    "timeout_seconds": 15,
+    "strict_stderr": True,
+    "environment": {},
+}
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "schema_version": 1,
     "database": ".trajecta/evaluations.sqlite3",
     "adapter": {
         "default_timeout_seconds": 60,
+        "require_zero_exit": True,
+        "require_clean_stderr": False,
     },
     "run": {
         "min_repetitions": 10,
@@ -53,6 +84,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "evaluation": {
         "default_evaluator": "bbh_exact",
+        "stability_k_values": [1, 3, 5, 10],
+        "flakiness_band": [0.4, 0.6],
         "hybrid_weights": {
             "deterministic": 0.5,
             "judge": 0.5,
@@ -132,6 +165,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "ci_gate": {
         "max_regression": 0.0,
         "max_failure_rate_increase": 0.0,
+        "max_p95_latency_increase_pct": 20.0,
     },
 }
 
@@ -170,8 +204,9 @@ def ensure_project_files(
     config_path: Path | None = None,
     dockerfile_path: Path | None = None,
     overwrite: bool = False,
+    include_examples: bool = True,
 ) -> dict[str, Any]:
-    """Ensure config and Dockerfile exist, returning merged config and file status."""
+    """Ensure config, Dockerfile, and starter mock agent files exist."""
     cfg_path = config_path or DEFAULT_CONFIG_PATH
     cfg_created = False
     if overwrite or not cfg_path.exists():
@@ -188,10 +223,32 @@ def ensure_project_files(
         df_target.write_text(DEFAULT_DOCKERFILE, encoding="utf-8")
         df_created = True
 
+    examples_created: list[str] = []
+    sample_dataset_path = base_dir / "examples" / "sample_dataset.jsonl"
+    mock_agent_path = base_dir / "examples" / "mock_agent.py"
+    mock_adapter_path = base_dir / "examples" / "mock_agent.json"
+    if include_examples:
+        (base_dir / "examples").mkdir(parents=True, exist_ok=True)
+        if overwrite or not sample_dataset_path.exists():
+            sample_dataset_path.write_text(DEFAULT_SAMPLE_DATASET, encoding="utf-8")
+            examples_created.append(str(sample_dataset_path))
+        if overwrite or not mock_agent_path.exists():
+            mock_agent_path.write_text(DEFAULT_MOCK_AGENT, encoding="utf-8")
+            examples_created.append(str(mock_agent_path))
+        if overwrite or not mock_adapter_path.exists():
+            adapter_cfg = deepcopy(DEFAULT_MOCK_ADAPTER)
+            adapter_cfg["command"] = [sys.executable, str(mock_agent_path)]
+            mock_adapter_path.write_text(json.dumps(adapter_cfg, indent=2) + "\n", encoding="utf-8")
+            examples_created.append(str(mock_adapter_path))
+
     return {
         "config": config,
         "config_path": cfg_path,
         "config_created": cfg_created,
         "dockerfile_path": df_target,
         "dockerfile_created": df_created,
+        "examples_created": examples_created,
+        "sample_dataset_path": sample_dataset_path,
+        "mock_agent_path": mock_agent_path,
+        "mock_adapter_path": mock_adapter_path,
     }

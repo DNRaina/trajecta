@@ -5,9 +5,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import hashlib
-import html
 import json
-import math
 import os
 from pathlib import Path
 import sqlite3
@@ -20,6 +18,8 @@ from components.docker_sandbox import DockerCodingExecutor, launch_sandbox
 from components.router import EvaluationRouter
 from config import DEFAULT_CONFIG_PATH, ensure_project_files, load_config, resolve_path
 from dataset_interface import JsonlDataset
+from html_report import render_dashboard_html, render_run_report_html
+from metrics import capture_git_metadata, compute_stability, stats
 
 
 def now() -> str:
@@ -68,6 +68,13 @@ def db(path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _ensure_columns(conn: sqlite3.Connection, table: str, columns: dict[str, str]) -> None:
+    existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+    for col_name, col_def in columns.items():
+        if col_name not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+
+
 def init_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(
         """
@@ -96,7 +103,10 @@ def init_schema(conn: sqlite3.Connection) -> None:
             started_at TEXT NOT NULL,
             completed_at TEXT,
             status TEXT NOT NULL CHECK(status IN ('running', 'completed', 'failed')),
-            error TEXT
+            error TEXT,
+            git_commit TEXT,
+            git_branch TEXT,
+            git_dirty INTEGER
         );
         CREATE TABLE IF NOT EXISTS attempts(
             run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
@@ -108,6 +118,10 @@ def init_schema(conn: sqlite3.Connection) -> None:
             duration_ms REAL NOT NULL,
             error TEXT,
             response_metadata_json TEXT NOT NULL,
+            exit_code INTEGER,
+            stderr_text TEXT,
+            stdout_text TEXT,
+            stdin_json TEXT,
             PRIMARY KEY(run_id, repetition, case_id)
         );
         CREATE TABLE IF NOT EXISTS dataset_snapshots(
@@ -136,6 +150,16 @@ def init_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS attempts_by_run ON attempts(run_id);
         """
     )
+    _ensure_columns(
+        conn,
+        "runs",
+        {"git_commit": "TEXT", "git_branch": "TEXT", "git_dirty": "INTEGER"},
+    )
+    _ensure_columns(
+        conn,
+        "attempts",
+        {"exit_code": "INTEGER", "stderr_text": "TEXT", "stdout_text": "TEXT", "stdin_json": "TEXT"},
+    )
     conn.commit()
 
 
@@ -149,19 +173,6 @@ def load_cases(conn: sqlite3.Connection, suite: str) -> list[dict[str, Any]]:
         }
         for r in conn.execute("SELECT * FROM cases WHERE suite=? ORDER BY case_id", (suite,))
     ]
-
-
-def stats(xs: list[float]) -> dict[str, Any]:
-    if not xs:
-        return {"count": 0, "mean": None, "min": None, "max": None, "stddev": None}
-    mean = sum(xs) / len(xs)
-    return {
-        "count": len(xs),
-        "mean": mean,
-        "min": min(xs),
-        "max": max(xs),
-        "stddev": math.sqrt(sum((x - mean) ** 2 for x in xs) / len(xs)),
-    }
 
 
 def load_adapter(file_path: Path, default_timeout: float) -> dict[str, Any]:
@@ -180,37 +191,126 @@ def load_adapter(file_path: Path, default_timeout: float) -> dict[str, Any]:
     env = cfg["environment"]
     if not isinstance(env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items()):
         fail("adapter.environment must map strings to strings")
-    return {"command": cmd, "timeout_seconds": timeout, "environment": env}
+    result: dict[str, Any] = {"command": cmd, "timeout_seconds": timeout, "environment": env}
+    if "strict_stderr" in cfg:
+        result["strict_stderr"] = bool(cfg["strict_stderr"])
+    if "require_zero_exit" in cfg:
+        result["require_zero_exit"] = bool(cfg["require_zero_exit"])
+    return result
 
 
-def invoke(adapter: dict[str, Any], request: dict[str, Any]) -> tuple[str | None, dict[str, Any], str | None, float]:
+def invoke(
+    adapter: dict[str, Any],
+    request: dict[str, Any],
+    *,
+    timeout_override: float | None = None,
+    strict_stderr: bool = False,
+    require_zero_exit: bool = True,
+) -> dict[str, Any]:
+    """Execute *adapter* subprocess with JSON stdin and return output, traces, and errors."""
     started = time.perf_counter()
     env = os.environ.copy()
     env.update(adapter["environment"])
+    stdin_payload = canon(request)
+    timeout = float(timeout_override) if timeout_override is not None else float(adapter["timeout_seconds"])
+
     try:
         proc = subprocess.run(
             adapter["command"],
-            input=canon(request) + "\n",
+            input=stdin_payload + "\n",
             capture_output=True,
             text=True,
-            timeout=adapter["timeout_seconds"],
+            timeout=timeout,
             env=env,
         )
     except FileNotFoundError:
-        return None, {}, f"adapter executable not found: {adapter['command'][0]}", (time.perf_counter() - started) * 1000
-    except subprocess.TimeoutExpired:
-        return None, {}, f"adapter timed out after {adapter['timeout_seconds']} seconds", (time.perf_counter() - started) * 1000
+        return {
+            "output": None,
+            "metadata": {},
+            "error": f"adapter executable not found: {adapter['command'][0]}",
+            "duration_ms": (time.perf_counter() - started) * 1000,
+            "exit_code": None,
+            "stderr": "",
+            "stdout": "",
+            "stdin": stdin_payload,
+        }
+    except subprocess.TimeoutExpired as exc:
+        return {
+            "output": None,
+            "metadata": {},
+            "error": f"adapter timed out after {timeout} seconds",
+            "duration_ms": (time.perf_counter() - started) * 1000,
+            "exit_code": None,
+            "stderr": (exc.stderr or "") if isinstance(exc.stderr, str) else "",
+            "stdout": (exc.stdout or "") if isinstance(exc.stdout, str) else "",
+            "stdin": stdin_payload,
+        }
+
     ms = (time.perf_counter() - started) * 1000
-    if proc.returncode:
-        return None, {}, f"adapter exited {proc.returncode}: {proc.stderr.strip() or 'no stderr'}", ms
+    stderr_txt = proc.stderr or ""
+    stdout_txt = proc.stdout or ""
+
+    if require_zero_exit and proc.returncode != 0:
+        return {
+            "output": None,
+            "metadata": {},
+            "error": f"adapter exited {proc.returncode}: {stderr_txt.strip() or 'no stderr'}",
+            "duration_ms": ms,
+            "exit_code": proc.returncode,
+            "stderr": stderr_txt,
+            "stdout": stdout_txt,
+            "stdin": stdin_payload,
+        }
+
+    if strict_stderr and stderr_txt.strip():
+        return {
+            "output": None,
+            "metadata": {},
+            "error": f"adapter produced non-empty stderr: {stderr_txt.strip()[:240]}",
+            "duration_ms": ms,
+            "exit_code": proc.returncode,
+            "stderr": stderr_txt,
+            "stdout": stdout_txt,
+            "stdin": stdin_payload,
+        }
+
     try:
-        response = json.loads(proc.stdout)
+        response = json.loads(stdout_txt)
     except json.JSONDecodeError:
-        return None, {}, "adapter returned invalid JSON", ms
+        return {
+            "output": None,
+            "metadata": {},
+            "error": "adapter returned invalid JSON",
+            "duration_ms": ms,
+            "exit_code": proc.returncode,
+            "stderr": stderr_txt,
+            "stdout": stdout_txt,
+            "stdin": stdin_payload,
+        }
+
     if not isinstance(response, dict) or not isinstance(response.get("output"), str):
-        return None, {}, "adapter response must be an object with an output string", ms
+        return {
+            "output": None,
+            "metadata": {},
+            "error": "adapter response must be an object with an output string",
+            "duration_ms": ms,
+            "exit_code": proc.returncode,
+            "stderr": stderr_txt,
+            "stdout": stdout_txt,
+            "stdin": stdin_payload,
+        }
+
     output = response.pop("output")
-    return output, response, None, ms
+    return {
+        "output": output,
+        "metadata": response,
+        "error": None,
+        "duration_ms": ms,
+        "exit_code": proc.returncode,
+        "stderr": stderr_txt,
+        "stdout": stdout_txt,
+        "stdin": stdin_payload,
+    }
 
 
 def _build_judge_fn(judge_adapter: dict[str, Any], run_id: str, repetition: list[int]):
@@ -232,7 +332,9 @@ def _build_judge_fn(judge_adapter: dict[str, Any], run_id: str, repetition: list
                 "rationale": det_result.rationale,
             },
         }
-        _, details, error, _ = invoke(judge_adapter, payload)
+        inv = invoke(judge_adapter, payload)
+        details = inv["metadata"]
+        error = inv["error"]
         score = None
         if not error:
             try:
@@ -258,7 +360,8 @@ def _resolve_judge_path(args: argparse.Namespace, config: dict[str, Any]) -> Pat
 
 
 def command_init(args: argparse.Namespace) -> None:
-    scaffold = ensure_project_files(config_path=args.config)
+    include_examples = not getattr(args, "no_examples", False)
+    scaffold = ensure_project_files(config_path=args.config, include_examples=include_examples)
     config = scaffold["config"]
     db_path = resolve_db_path(args, config)
     with db(db_path) as conn:
@@ -284,6 +387,15 @@ def command_init(args: argparse.Namespace) -> None:
             "config_created": scaffold["config_created"],
             "dockerfile": str(scaffold["dockerfile_path"].resolve()),
             "dockerfile_created": scaffold["dockerfile_created"],
+            "examples_created": scaffold["examples_created"],
+            "sample_dataset": str(scaffold["sample_dataset_path"]),
+            "mock_agent": str(scaffold["mock_agent_path"]),
+            "mock_adapter": str(scaffold["mock_adapter_path"]),
+            "next_steps": [
+                f"python trajecta_eval.py import-dataset --suite sample --file {scaffold['sample_dataset_path']}",
+                f"python trajecta_eval.py run --suite sample --adapter {scaffold['mock_adapter_path']} --run-id demo-1",
+                "python trajecta_eval.py report --run-id demo-1 --output reports/demo-1.html",
+            ],
             "docker": docker_status,
         }
     )
@@ -329,6 +441,7 @@ def command_import(args: argparse.Namespace) -> None:
 def command_run(args: argparse.Namespace) -> None:
     config = load_config(args.config)
     run_cfg = config.get("run", {})
+    adapter_cfg = config.get("adapter", {})
     min_reps = int(run_cfg.get("min_repetitions", 10))
     max_reps = int(run_cfg.get("max_repetitions", 50))
     repetitions = args.repetitions if args.repetitions is not None else int(run_cfg.get("default_repetitions", min_reps))
@@ -336,12 +449,22 @@ def command_run(args: argparse.Namespace) -> None:
         fail(f"--repetitions must be between {min_reps} and {max_reps}")
 
     seed = args.seed if args.seed is not None else int(run_cfg.get("default_seed", 0))
-    default_timeout = float(config.get("adapter", {}).get("default_timeout_seconds", 60))
+    default_timeout = float(adapter_cfg.get("default_timeout_seconds", 60))
     adapter = load_adapter(args.adapter, default_timeout)
+
+    strict_stderr = bool(
+        getattr(args, "strict_stderr", False)
+        or adapter.get("strict_stderr", False)
+        or adapter_cfg.get("require_clean_stderr", False)
+    )
+    require_zero_exit = bool(adapter.get("require_zero_exit", adapter_cfg.get("require_zero_exit", True)))
 
     judge_path = _resolve_judge_path(args, config)
     judge_adapter = load_adapter(judge_path, default_timeout) if judge_path is not None else None
     judge_hash = sha(judge_adapter) if judge_adapter is not None else None
+
+    git_meta = capture_git_metadata(args.config.parent if args.config.parent.exists() else None)
+    git_dirty_int = None if git_meta["dirty"] is None else int(bool(git_meta["dirty"]))
 
     db_path = resolve_db_path(args, config)
     with db(db_path) as conn:
@@ -374,9 +497,22 @@ def command_run(args: argparse.Namespace) -> None:
         conn.execute("INSERT OR IGNORE INTO dataset_snapshots VALUES(?,?,?)", (dataset_hash, canon(data), now()))
         try:
             conn.execute(
-                "INSERT INTO runs(run_id,suite,adapter_json,adapter_sha256,dataset_sha256,evaluator,repetitions,seed,started_at,status) "
-                "VALUES(?,?,?,?,?,?,?,?,?,'running')",
-                (run_id, args.suite, canon(adapter), sha(adapter), dataset_hash, run_evaluator, repetitions, seed, now()),
+                "INSERT INTO runs(run_id,suite,adapter_json,adapter_sha256,dataset_sha256,evaluator,repetitions,"
+                "seed,started_at,status,git_commit,git_branch,git_dirty) VALUES(?,?,?,?,?,?,?,?,?,'running',?,?,?)",
+                (
+                    run_id,
+                    args.suite,
+                    canon(adapter),
+                    sha(adapter),
+                    dataset_hash,
+                    run_evaluator,
+                    repetitions,
+                    seed,
+                    now(),
+                    git_meta["commit"],
+                    git_meta["branch"],
+                    git_dirty_int,
+                ),
             )
         except sqlite3.IntegrityError:
             fail(f"run id already exists: {run_id}")
@@ -386,7 +522,8 @@ def command_run(args: argparse.Namespace) -> None:
         for rep in range(repetitions):
             current_rep[0] = rep
             for case in data:
-                output, meta, error, ms = invoke(
+                case_timeout = (case["metadata"] or {}).get("timeout_seconds")
+                inv = invoke(
                     adapter,
                     {
                         "case_id": case["case_id"],
@@ -396,7 +533,15 @@ def command_run(args: argparse.Namespace) -> None:
                         "repetition": rep,
                         "seed": seed,
                     },
+                    timeout_override=float(case_timeout) if case_timeout is not None else None,
+                    strict_stderr=strict_stderr,
+                    require_zero_exit=require_zero_exit,
                 )
+                output = inv["output"]
+                meta = inv["metadata"]
+                error = inv["error"]
+                ms = inv["duration_ms"]
+
                 if error:
                     passed_val = None
                     score_val = None
@@ -434,8 +579,22 @@ def command_run(args: argparse.Namespace) -> None:
                         )
 
                 conn.execute(
-                    "INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?,?)",
-                    (run_id, rep, case["case_id"], output, passed_val, score_val, ms, error, canon(meta)),
+                    "INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        run_id,
+                        rep,
+                        case["case_id"],
+                        output,
+                        passed_val,
+                        score_val,
+                        ms,
+                        error,
+                        canon(meta),
+                        inv["exit_code"],
+                        inv["stderr"],
+                        inv["stdout"],
+                        inv["stdin"],
+                    ),
                 )
                 conn.commit()
                 if error and args.fail_fast:
@@ -450,11 +609,11 @@ def command_run(args: argparse.Namespace) -> None:
         )
         conn.commit()
 
-    report = build_report(db_path, run_id)
+    report = build_report(db_path, run_id, config=config)
     emit({"ok": not stopped, "run_id": run_id, "report": report["summary"]})
 
 
-def build_report(database: Path, run_id: str) -> dict[str, Any]:
+def build_report(database: Path, run_id: str, config: dict[str, Any] | None = None) -> dict[str, Any]:
     with db(database) as conn:
         init_schema(conn)
         run_row = conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
@@ -464,8 +623,14 @@ def build_report(database: Path, run_id: str) -> dict[str, Any]:
         judgements = [dict(x) for x in conn.execute("SELECT * FROM judgements WHERE run_id=? ORDER BY repetition,case_id", (run_id,))]
         case_count = conn.execute("SELECT COUNT(*) FROM cases WHERE suite=?", (run_row["suite"],)).fetchone()[0]
 
+    eval_cfg = (config or {}).get("evaluation", {})
+    k_values = eval_cfg.get("stability_k_values", [1, 3, 5, 10])
+    flaky_band = tuple(eval_cfg.get("flakiness_band", [0.4, 0.6]))
+    stability = compute_stability(attempts, k_values=k_values, flakiness_band=flaky_band)
+
     scores = [float(x["score"]) for x in attempts if x["score"] is not None]
     judge_scores = [float(x["score"]) for x in judgements if x["score"] is not None]
+    durations = [float(x["duration_ms"]) for x in attempts]
     per_rep = []
     for rep in range(run_row["repetitions"]):
         group = [x for x in attempts if x["repetition"] == rep]
@@ -478,19 +643,31 @@ def build_report(database: Path, run_id: str) -> dict[str, Any]:
                 "duration_ms": stats([float(x["duration_ms"]) for x in group]),
             }
         )
+
+    run_dict = {k: run_row[k] for k in run_row.keys() if k != "adapter_json"}
+    run_dict["git"] = {
+        "commit": run_dict.get("git_commit"),
+        "branch": run_dict.get("git_branch"),
+        "dirty": None if run_dict.get("git_dirty") is None else bool(run_dict.get("git_dirty")),
+    }
+
     return {
         "schema_version": 1,
-        "run": {k: run_row[k] for k in run_row.keys() if k != "adapter_json"},
+        "run": run_dict,
         "adapter": json.loads(run_row["adapter_json"]),
         "summary": {
             "expected_attempts": run_row["repetitions"] * case_count,
             "attempts": len(attempts),
             "adapter_failures": sum(x["error"] is not None for x in attempts),
             "score": stats(scores),
-            "duration_ms": stats([float(x["duration_ms"]) for x in attempts]),
+            "duration_ms": stats(durations),
+            "pass_at_k": stability["pass_at_k"],
+            "pass_pow_k": stability["pass_pow_k"],
+            "flaky_cases": stability["flaky_cases"],
             "judgements": len(judgements),
             "judge_score": stats(judge_scores),
         },
+        "per_case": stability["per_case"],
         "per_repetition": per_rep,
         "attempts": attempts,
     }
@@ -499,12 +676,19 @@ def build_report(database: Path, run_id: str) -> dict[str, Any]:
 def command_report(args: argparse.Namespace) -> None:
     config = load_config(args.config)
     db_path = resolve_db_path(args, config)
-    report = build_report(db_path, args.run_id)
-    text = json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+    report = build_report(db_path, args.run_id, config=config)
+
+    fmt = getattr(args, "format", "auto")
+    if fmt == "auto":
+        is_html = bool(args.output and args.output.suffix.lower() in (".html", ".htm"))
+    else:
+        is_html = fmt == "html"
+
+    text = render_run_report_html(report) if is_html else (json.dumps(report, ensure_ascii=False, sort_keys=True, indent=2) + "\n")
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(text, encoding="utf-8")
-        emit({"ok": True, "run_id": args.run_id, "report_file": str(args.output.resolve())})
+        emit({"ok": True, "run_id": args.run_id, "format": "html" if is_html else "json", "report_file": str(args.output.resolve())})
     else:
         print(text, end="")
 
@@ -517,6 +701,8 @@ def category(attempt: dict[str, Any]) -> str:
         return "timeout"
     if "executable not found" in error:
         return "adapter_not_found"
+    if "non-empty stderr" in error:
+        return "dirty_stderr"
     if "invalid JSON" in error or "output string" in error:
         return "invalid_adapter_response"
     if "adapter exited" in error:
@@ -526,37 +712,45 @@ def category(attempt: dict[str, Any]) -> str:
     return "incorrect_answer"
 
 
-def command_compare(args: argparse.Namespace) -> None:
-    config = load_config(args.config)
-    db_path = resolve_db_path(args, config)
-    with db(db_path) as conn:
-        init_schema(conn)
-        left = conn.execute("SELECT * FROM runs WHERE run_id=?", (args.baseline,)).fetchone()
-        right = conn.execute("SELECT * FROM runs WHERE run_id=?", (args.candidate,)).fetchone()
-        if left is None or right is None:
-            fail("both --baseline and --candidate must be existing run IDs")
-        if left["suite"] != right["suite"]:
-            fail("runs use different suites and cannot be paired")
-        if left["dataset_sha256"] != right["dataset_sha256"]:
-            fail("runs use different dataset versions and cannot be paired")
+def _compute_comparison(
+    conn: sqlite3.Connection,
+    baseline_id: str,
+    candidate_id: str,
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    left = conn.execute("SELECT * FROM runs WHERE run_id=?", (baseline_id,)).fetchone()
+    right = conn.execute("SELECT * FROM runs WHERE run_id=?", (candidate_id,)).fetchone()
+    if left is None or right is None:
+        fail("both baseline and candidate must be existing run IDs")
+    if left["suite"] != right["suite"]:
+        fail("runs use different suites and cannot be paired")
+    if left["dataset_sha256"] != right["dataset_sha256"]:
+        fail("runs use different dataset versions and cannot be paired")
 
-        def fetch(run_id: str) -> dict[tuple[int, str], dict[str, Any]]:
-            return {
-                (r["repetition"], r["case_id"]): dict(r)
-                for r in conn.execute("SELECT * FROM attempts WHERE run_id=?", (run_id,))
-            }
+    def fetch(run_id: str) -> dict[tuple[int, str], dict[str, Any]]:
+        return {
+            (r["repetition"], r["case_id"]): dict(r)
+            for r in conn.execute("SELECT * FROM attempts WHERE run_id=?", (run_id,))
+        }
 
-        base, cand = fetch(args.baseline), fetch(args.candidate)
-
+    base, cand = fetch(baseline_id), fetch(candidate_id)
     keys = sorted(set(base) | set(cand))
     changes = []
     transition: dict[str, int] = {}
+
     for key in keys:
         before, after = base.get(key), cand.get(key)
         bcat = category(before) if before else "missing"
         acat = category(after) if after else "missing"
         bscore = None if not before else before["score"]
         ascore = None if not after else after["score"]
+        bpass = None if not before else before.get("passed")
+        apass = None if not after else after.get("passed")
+        bdur = None if not before else before.get("duration_ms")
+        adur = None if not after else after.get("duration_ms")
+        bexit = None if not before else before.get("exit_code")
+        aexit = None if not after else after.get("exit_code")
+
         if bscore is None or ascore is None:
             direction = "inconclusive"
         elif ascore > bscore:
@@ -565,45 +759,93 @@ def command_compare(args: argparse.Namespace) -> None:
             direction = "regressed"
         else:
             direction = "unchanged"
+
+        flip = None
+        if bpass == 1 and apass != 1:
+            flip = "PASS -> FAIL"
+        elif bpass != 1 and apass == 1:
+            flip = "FAIL -> PASS"
+
         pair = f"{bcat} -> {acat}"
         transition[pair] = transition.get(pair, 0) + 1
-        if direction != "unchanged" or bcat != acat:
+        if direction != "unchanged" or bcat != acat or flip is not None:
             changes.append(
                 {
                     "repetition": key[0],
                     "case_id": key[1],
                     "direction": direction,
-                    "baseline": {"score": bscore, "category": bcat},
-                    "candidate": {"score": ascore, "category": acat},
+                    "flip": flip,
+                    "duration_delta_ms": None if bdur is None or adur is None else adur - bdur,
+                    "baseline": {
+                        "score": bscore,
+                        "passed": bpass,
+                        "category": bcat,
+                        "duration_ms": bdur,
+                        "exit_code": bexit,
+                    },
+                    "candidate": {
+                        "score": ascore,
+                        "passed": apass,
+                        "category": acat,
+                        "duration_ms": adur,
+                        "exit_code": aexit,
+                        "stdin_json": after.get("stdin_json") if after else None,
+                        "stdout_text": after.get("stdout_text") if after else None,
+                        "stderr_text": after.get("stderr_text") if after else None,
+                        "error": after.get("error") if after else None,
+                    },
                 }
             )
 
-    def mean(run: dict[tuple[int, str], dict[str, Any]]) -> float | None:
+    def mean_score(run: dict[tuple[int, str], dict[str, Any]]) -> float | None:
         return stats([float(x["score"]) for x in run.values() if x["score"] is not None])["mean"]
 
-    def failure_rate(run: dict[tuple[int, str], dict[str, Any]]) -> float:
-        if not run:
-            return 0.0
-        return sum(1 for x in run.values() if x["error"] is not None) / len(run)
+    def latency_stats(run: dict[tuple[int, str], dict[str, Any]]) -> dict[str, Any]:
+        return stats([float(x["duration_ms"]) for x in run.values() if x.get("duration_ms") is not None])
 
-    b_mean, c_mean = mean(base), mean(cand)
+    def failure_rate(run: dict[tuple[int, str], dict[str, Any]]) -> float:
+        return (sum(1 for x in run.values() if x["error"] is not None) / len(run)) if run else 0.0
+
+    b_mean, c_mean = mean_score(base), mean_score(cand)
     b_fail, c_fail = failure_rate(base), failure_rate(cand)
-    result = {
+    b_lat, c_lat = latency_stats(base), latency_stats(cand)
+    b_p95, c_p95 = b_lat["p95"], c_lat["p95"]
+    p95_delta_pct = None
+    if b_p95 is not None and c_p95 is not None and b_p95 > 0:
+        p95_delta_pct = ((c_p95 - b_p95) / b_p95) * 100.0
+
+    return {
         "ok": True,
-        "baseline": args.baseline,
-        "candidate": args.candidate,
+        "baseline": baseline_id,
+        "candidate": candidate_id,
         "suite": left["suite"],
         "dataset_sha256": left["dataset_sha256"],
+        "baseline_git": {"commit": left["git_commit"], "branch": left["git_branch"], "dirty": left["git_dirty"]},
+        "candidate_git": {"commit": right["git_commit"], "branch": right["git_branch"], "dirty": right["git_dirty"]},
         "baseline_score": b_mean,
         "candidate_score": c_mean,
         "score_delta": None if b_mean is None or c_mean is None else c_mean - b_mean,
         "baseline_failure_rate": b_fail,
         "candidate_failure_rate": c_fail,
         "failure_rate_delta": c_fail - b_fail,
+        "baseline_p50_ms": b_lat["p50"],
+        "candidate_p50_ms": c_lat["p50"],
+        "baseline_p95_ms": b_p95,
+        "candidate_p95_ms": c_p95,
+        "latency_p95_delta_pct": p95_delta_pct,
         "paired_attempts": len(keys),
         "failure_transitions": transition,
         "changes": changes,
     }
+
+
+def command_compare(args: argparse.Namespace) -> None:
+    config = load_config(args.config)
+    db_path = resolve_db_path(args, config)
+    with db(db_path) as conn:
+        init_schema(conn)
+        result = _compute_comparison(conn, args.baseline, args.candidate, config)
+
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -612,11 +854,77 @@ def command_compare(args: argparse.Namespace) -> None:
                 "ok": True,
                 "comparison_file": str(args.output.resolve()),
                 "score_delta": result["score_delta"],
-                "changed_attempts": len(changes),
+                "latency_p95_delta_pct": result["latency_p95_delta_pct"],
+                "changed_attempts": len(result["changes"]),
             }
         )
     else:
         print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+
+
+def _trunc(text: str | None, limit: int) -> str:
+    if not text:
+        return ""
+    clean = text.strip()
+    if len(clean) <= limit:
+        return clean
+    return clean[:limit] + "...[truncated]"
+
+
+def command_diff(args: argparse.Namespace) -> None:
+    config = load_config(args.config)
+    db_path = resolve_db_path(args, config)
+    with db(db_path) as conn:
+        init_schema(conn)
+        comp = _compute_comparison(conn, args.run_a, args.run_b, config)
+
+    if getattr(args, "json", False):
+        print(json.dumps(comp, ensure_ascii=False, indent=2, sort_keys=True))
+        return
+
+    regressions = [c for c in comp["changes"] if c.get("flip") == "PASS -> FAIL" or c["direction"] == "regressed"]
+    fixes = [c for c in comp["changes"] if c.get("flip") == "FAIL -> PASS" or c["direction"] == "improved"]
+    limit = int(getattr(args, "max_trace_chars", 400))
+
+    lines = [
+        f"Trajecta Diff: {args.run_a} -> {args.run_b} (suite: {comp['suite']})",
+        f"Score: {comp['baseline_score']} -> {comp['candidate_score']} (delta={comp['score_delta']})",
+        f"Latency p95: {comp['baseline_p95_ms']} ms -> {comp['candidate_p95_ms']} ms "
+        f"(delta_pct={comp['latency_p95_delta_pct']})",
+        f"Regressions (PASS -> FAIL / regressed): {len(regressions)} | Fixes (FAIL -> PASS / improved): {len(fixes)}",
+        "",
+    ]
+    if regressions:
+        lines.append("=== REGRESSIONS (PASS -> FAIL) ===")
+        for item in regressions:
+            b, c = item["baseline"], item["candidate"]
+            lines.append(
+                f"[rep {item['repetition']}] {item['case_id']} | {item.get('flip') or item['direction']} | "
+                f"exit {b.get('exit_code')} -> {c.get('exit_code')} | "
+                f"latency {b.get('duration_ms'):.1f}ms -> {c.get('duration_ms'):.1f}ms"
+                if b.get("duration_ms") is not None and c.get("duration_ms") is not None
+                else f"[rep {item['repetition']}] {item['case_id']} | {item.get('flip') or item['direction']}"
+            )
+            lines.append(f"  stdin : {c.get('stdin_json') or '(not recorded)'}")
+            lines.append(f"  stdout: {_trunc(c.get('stdout_text'), limit)}")
+            if c.get("stderr_text") or c.get("error"):
+                lines.append(f"  stderr: {_trunc(c.get('stderr_text') or c.get('error'), limit)}")
+        lines.append("")
+
+    if fixes:
+        lines.append("=== FIXES (FAIL -> PASS) ===")
+        for item in fixes:
+            b, c = item["baseline"], item["candidate"]
+            lines.append(
+                f"[rep {item['repetition']}] {item['case_id']} | {item.get('flip') or item['direction']} | "
+                f"exit {b.get('exit_code')} -> {c.get('exit_code')}"
+            )
+        lines.append("")
+
+    if not regressions and not fixes:
+        lines.append("No PASS/FAIL flips or score regressions detected.")
+
+    print("\n".join(lines))
 
 
 def command_dashboard(args: argparse.Namespace) -> None:
@@ -627,24 +935,11 @@ def command_dashboard(args: argparse.Namespace) -> None:
         runs = [
             dict(x)
             for x in conn.execute(
-                "SELECT run_id,suite,evaluator,status,started_at,completed_at,repetitions,dataset_sha256 "
-                "FROM runs ORDER BY started_at DESC"
+                "SELECT run_id,suite,evaluator,status,started_at,completed_at,repetitions,"
+                "dataset_sha256,git_commit,git_branch,git_dirty FROM runs ORDER BY started_at DESC"
             )
         ]
-    cols = ("run_id", "suite", "evaluator", "status", "repetitions", "started_at", "completed_at", "dataset_sha256")
-    rows = "".join(
-        "<tr>" + "".join(f"<td>{html.escape(str(r[k]))}</td>" for k in cols) + "</tr>"
-        for r in runs
-    )
-    body = (
-        "<!doctype html><meta charset=utf-8><title>Trajecta experiments</title>"
-        "<style>body{font-family:system-ui;margin:2rem}table{border-collapse:collapse;width:100%}"
-        "td,th{border:1px solid #ccc;padding:.5rem;text-align:left}th{background:#eee}</style>"
-        f"<h1>Trajecta experiment dashboard</h1><p>Generated {html.escape(now())}</p>"
-        "<table><thead><tr><th>Run</th><th>Suite</th><th>Evaluator</th><th>Status</th>"
-        "<th>Repetitions</th><th>Started</th><th>Completed</th><th>Dataset hash</th></tr></thead>"
-        f"<tbody>{rows}</tbody></table>"
-    )
+    body = render_dashboard_html(runs)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(body, encoding="utf-8")
     emit({"ok": True, "dashboard_file": str(args.output.resolve()), "runs": len(runs)})
@@ -685,7 +980,7 @@ def command_trajectory(args: argparse.Namespace) -> None:
         rows = [
             dict(x)
             for x in conn.execute(
-                "SELECT repetition,case_id,output_text,error,response_metadata_json "
+                "SELECT repetition,case_id,output_text,error,exit_code,stderr_text,stdin_json,response_metadata_json "
                 "FROM attempts WHERE run_id=? ORDER BY repetition,case_id",
                 (args.run_id,),
             )
@@ -718,7 +1013,7 @@ def command_judge(args: argparse.Namespace) -> None:
         judge_hash = sha(judge)
         for item in attempts:
             case = case_map[item["case_id"]]
-            _, details, error, _ = invoke(
+            inv = invoke(
                 judge,
                 {
                     "run_id": args.run_id,
@@ -730,6 +1025,8 @@ def command_judge(args: argparse.Namespace) -> None:
                     "category": (case["metadata"] or {}).get("category", "unspecified"),
                 },
             )
+            details = inv["metadata"]
+            error = inv["error"]
             score = None
             if not error:
                 try:
@@ -755,9 +1052,10 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--database", type=Path, default=None, help="override SQLite database path from config")
     sub = p.add_subparsers(dest="command", required=True)
 
-    x = sub.add_parser("init", help="initialize config, Dockerfile, sandbox container, and database")
+    x = sub.add_parser("init", help="initialize config, Dockerfile, mock agent, sandbox container, and database")
     x.add_argument("--skip-docker", action="store_true", help="skip launching the Docker sandbox container")
     x.add_argument("--no-docker-build", action="store_true", help="skip building the Docker image before running")
+    x.add_argument("--no-examples", action="store_true", help="skip scaffolding sample dataset and mock agent")
     x.set_defaults(handler=command_init)
 
     x = sub.add_parser("import-dataset", help="import JSONL rows via JsonlDataset connector")
@@ -773,12 +1071,14 @@ def parser() -> argparse.ArgumentParser:
     x.add_argument("--seed", type=int, default=None)
     x.add_argument("--run-id")
     x.add_argument("--judge", type=Path, default=None, help="optional LLM judge adapter for hybrid/reasoning scoring")
+    x.add_argument("--strict-stderr", action="store_true", help="fail attempts that write to stderr even if exit code is 0")
     x.add_argument("--fail-fast", action="store_true")
     x.set_defaults(handler=command_run)
 
-    x = sub.add_parser("report", help="print or write a reproducible JSON report")
+    x = sub.add_parser("report", help="print or export a reproducible JSON or static HTML report")
     x.add_argument("--run-id", required=True)
     x.add_argument("--output", type=Path)
+    x.add_argument("--format", choices=("auto", "json", "html"), default="auto")
     x.set_defaults(handler=command_report)
 
     x = sub.add_parser("compare", help="pairwise compare two runs and categorize performance changes")
@@ -786,6 +1086,13 @@ def parser() -> argparse.ArgumentParser:
     x.add_argument("--candidate", required=True)
     x.add_argument("--output", type=Path)
     x.set_defaults(handler=command_compare)
+
+    x = sub.add_parser("diff", help="side-by-side terminal diff of two runs with reproducible failure traces")
+    x.add_argument("run_a")
+    x.add_argument("run_b")
+    x.add_argument("--json", action="store_true", help="emit JSON diff instead of terminal text")
+    x.add_argument("--max-trace-chars", type=int, default=400)
+    x.set_defaults(handler=command_diff)
 
     x = sub.add_parser("dashboard", help="generate a local HTML experiment dashboard")
     x.add_argument("--output", type=Path, required=True)
@@ -813,6 +1120,10 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
-if __name__ == "__main__":
-    parsed = parser().parse_args()
+def main(argv: list[str] | None = None) -> None:
+    parsed = parser().parse_args(argv)
     parsed.handler(parsed)
+
+
+if __name__ == "__main__":
+    main()

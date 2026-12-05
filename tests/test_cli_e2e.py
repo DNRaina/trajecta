@@ -30,10 +30,11 @@ class CliEndToEndTests(unittest.TestCase):
             self.assertTrue(init_out["dockerfile_created"])
             self.assertTrue((work / "Dockerfile").exists())
 
-            # Customize repetitions bounds to verify zero hardcoded 10-50 bounds
+            # Customize repetitions bounds and disable latency noise gate for fast dummy test
             cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
             cfg["run"]["min_repetitions"] = 2
             cfg["run"]["max_repetitions"] = 5
+            cfg["ci_gate"]["max_p95_latency_increase_pct"] = None
             cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
 
             # 2. Write mixed dataset (math, objective, general, exact_io)

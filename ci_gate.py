@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fail locally or in any CI system when a comparison exceeds a regression budget."""
+"""Fail locally or in any CI system when a comparison exceeds a score, failure, or latency budget."""
 from __future__ import annotations
 
 import argparse
@@ -16,6 +16,7 @@ def main() -> None:
     parser.add_argument("--comparison", type=Path, required=True)
     parser.add_argument("--max-regression", type=float, default=None)
     parser.add_argument("--max-failure-rate-increase", type=float, default=None)
+    parser.add_argument("--max-p95-latency-increase-pct", type=float, default=None)
     args = parser.parse_args()
 
     config = load_config(args.config)
@@ -25,6 +26,12 @@ def main() -> None:
         args.max_failure_rate_increase
         if args.max_failure_rate_increase is not None
         else float(gate_cfg.get("max_failure_rate_increase", 0.0))
+    )
+    cfg_p95 = gate_cfg.get("max_p95_latency_increase_pct")
+    max_p95_inc_pct = (
+        args.max_p95_latency_increase_pct
+        if args.max_p95_latency_increase_pct is not None
+        else (None if cfg_p95 is None else float(cfg_p95))
     )
 
     data = json.loads(args.comparison.read_text(encoding="utf-8"))
@@ -37,6 +44,14 @@ def main() -> None:
     if fail_delta is not None and fail_delta > max_fail_inc:
         print(
             f"CI gate failed: failure rate delta {fail_delta:.6f} exceeds {max_fail_inc:.6f}",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+    p95_delta_pct = data.get("latency_p95_delta_pct")
+    if max_p95_inc_pct is not None and p95_delta_pct is not None and p95_delta_pct > max_p95_inc_pct:
+        print(
+            f"CI gate failed: p95 latency jump {p95_delta_pct:.2f}% exceeds {max_p95_inc_pct:.2f}%",
             file=sys.stderr,
         )
         raise SystemExit(1)
