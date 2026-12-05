@@ -1,0 +1,110 @@
+{
+  "schema_version": 1,
+  "database": ".trajecta/evaluations.sqlite3",
+  "adapter": {
+    "default_timeout_seconds": 60
+  },
+  "run": {
+    "min_repetitions": 10,
+    "max_repetitions": 50,
+    "default_repetitions": 10,
+    "default_seed": 0
+  },
+  "docker": {
+    "dockerfile": "Dockerfile",
+    "image": "trajecta-sandbox:latest",
+    "container_name": "trajecta-sandbox",
+    "workdir": "/workspace",
+    "network": "none",
+    "memory_limit": "512m",
+    "cpus": "1.0",
+    "timeout_seconds": 15,
+    "launch_on_init": true,
+    "require_docker": false
+  },
+  "judge": {
+    "adapter": null
+  },
+  "evaluation": {
+    "default_evaluator": "bbh_exact",
+    "hybrid_weights": {
+      "deterministic": 0.5,
+      "judge": 0.5
+    },
+    "math_judge_policy": "if_needed",
+    "objective_judge_policy": "when_available",
+    "other_judge_policy": "when_available",
+    "category_routing": {
+      "mathematics": {
+        "evaluator": "math_numeric",
+        "mode": "math_hybrid",
+        "exact_io_evaluator": "exact_text"
+      },
+      "math": {
+        "evaluator": "math_numeric",
+        "mode": "math_hybrid",
+        "exact_io_evaluator": "exact_text"
+      },
+      "coding": {
+        "evaluator": "humaneval_harness",
+        "mode": "sandbox_only",
+        "exact_io_evaluator": "exact_text"
+      },
+      "code": {
+        "evaluator": "humaneval_harness",
+        "mode": "sandbox_only",
+        "exact_io_evaluator": "exact_text"
+      },
+      "objective": {
+        "evaluator": "bbh_exact",
+        "mode": "objective_hybrid",
+        "exact_io_evaluator": "exact_text"
+      },
+      "reasoning": {
+        "evaluator": "bbh_exact",
+        "mode": "objective_hybrid",
+        "exact_io_evaluator": "exact_text"
+      }
+    },
+    "default_route": {
+      "evaluator": "bbh_exact",
+      "mode": "hybrid",
+      "exact_io_evaluator": "exact_text"
+    }
+  },
+  "benchmarks": {
+    "output_dir": "benchmarks",
+    "http_timeout_seconds": 60,
+    "visibility": "public",
+    "sources": {
+      "gsm8k_weekend": {
+        "type": "gsm8k",
+        "url": "https://raw.githubusercontent.com/openai/grade-school-math/master/grade_school_math/data/test.jsonl",
+        "limit": 100,
+        "category": "mathematics",
+        "evaluator": "math_numeric",
+        "version": "upstream-master"
+      },
+      "humaneval": {
+        "type": "humaneval",
+        "url": "https://raw.githubusercontent.com/openai/human-eval/master/data/HumanEval.jsonl.gz",
+        "limit": 164,
+        "category": "coding",
+        "evaluator": "humaneval_harness",
+        "version": "upstream-master"
+      },
+      "bbh_weekend": {
+        "type": "bbh",
+        "url": "https://github.com/suzgunmirac/BIG-Bench-Hard/archive/refs/heads/main.zip",
+        "limit": 100,
+        "category": "objective",
+        "evaluator": "bbh_exact",
+        "version": "upstream-main"
+      }
+    }
+  },
+  "ci_gate": {
+    "max_regression": 0.0,
+    "max_failure_rate_increase": 0.0
+  }
+}

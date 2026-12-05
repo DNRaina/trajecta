@@ -22,16 +22,18 @@ flowchart LR
         InitBench --> CustomJSONL
     end
 
-    subgraph CLI["2. Trajecta Core CLI (trajecta_eval.py)"]
-        ImportCmd["import-dataset / register-benchmark"]
-        RunCmd["run (10-50 repetitions)"]
-        JudgeCmd["judge (post-hoc scoring)"]
+    subgraph CLI["2. Trajecta Core CLI (trajecta_eval.py + trajecta.config.json)"]
+        InitCmd["init (DB + config + Dockerfile + Docker sandbox)"]
+        ImportCmd["import-dataset (via JsonlDataset)"]
+        RunCmd["run (routed evaluators + configurable repetitions)"]
+        JudgeCmd["judge (post-hoc LLM scoring)"]
         AnalyzeCmd["report / trajectory / compare / dashboard"]
     end
 
-    subgraph Subprocess["3. Isolated Subprocess Adapters (JSON stdin/stdout)"]
+    subgraph Subprocess["3. Isolated Adapters & Sandbox"]
         Agent["Agent Adapter CLI\ncommand + env + timeout"]
-        Judge["Judge Adapter CLI\nscores recorded output 0..1"]
+        Judge["Judge Adapter CLI\nscores reasoning/output 0..1"]
+        Docker["Docker Coding Sandbox\n(Dockerfile, --network=none)"]
     end
 
     subgraph Store["4. SQLite Experiment Store"]
@@ -49,7 +51,9 @@ flowchart LR
     DB --> RunCmd
     RunCmd -- "JSON request per case/rep" --> Agent
     Agent -- "{output, ...metadata}" --> RunCmd
-    RunCmd -- "exact_text/v1 + duration_ms" --> DB
+    RunCmd -- "EvaluationRouter (math/objective/coding/hybrid/exact_io)" --> DB
+    RunCmd -- "coding tasks" --> Docker
+    RunCmd -- "reasoning/hybrid judge" --> Judge
 
     DB --> JudgeCmd
     JudgeCmd -- "input/output/expected JSON" --> Judge
@@ -136,26 +140,31 @@ erDiagram
     }
 ```
 
-### Extensibility Layer (`dataset_interface.py`, `plugins/`, `components/`)
+### Evaluation Routing & Connector Layer (`components/`, `plugins/`, `config.py`)
 
-Alongside the core CLI, the repository defines modular contracts for dataset normalization, domain-specific evaluators, and execution isolation:
+`trajecta_eval.py` connects `JsonlDataset`, `trajecta.config.json`, `EvaluationRouter`, and the `plugins/` registry:
 
 ```mermaid
 flowchart TD
-    DS["dataset_interface.py\nDatasetRecord & EvaluationDataset ABC\n(JsonlDataset)"]
-    COMP["components/protocol.py\nExecutionComponent & EvaluatorComponent"]
-    REG["plugins/registry.py\nEvaluator Protocol & EvaluationResult"]
+    CFG["config.py / trajecta.config.json\n(paths, repetitions, docker, routing, benchmarks)"]
+    DS["dataset_interface.py\nDatasetRecord & JsonlDataset"]
+    ROUTER["components/router.py\nEvaluationRouter"]
 
-    COMP --> C1["components/math.py"]
-    COMP --> C2["components/coding.py\n(container/VM boundary)"]
-    COMP --> C3["components/reasoning.py"]
+    CFG --> ROUTER
+    DS --> ROUTER
 
-    REG --> P1["plugins/math_numeric.py\n(math_numeric v1.0.0)"]
-    REG --> P2["plugins/bbh.py\n(bbh_exact v1.0.0)"]
-    REG --> P3["plugins/humaneval.py\n(humaneval_harness v1.0.0\nrefuses host execution)"]
+    ROUTER -- "require_exact_io" --> EXACT["plugins/exact_text.py\n(deterministic exact I/O)"]
+    ROUTER -- "mathematics" --> MATH["components/math.py\nMathNumericEvaluator + Judge if needed"]
+    ROUTER -- "objective / reasoning" --> OBJ["components/reasoning.py\nBBHExactEvaluator + reasoning + Judge"]
+    ROUTER -- "coding" --> CODE["components/coding.py\nHumanEvalHarness + DockerCodingExecutor"]
+    ROUTER -- "all other tasks" --> HYB["components/reasoning.py\nHybridEvaluator (deterministic + Judge)"]
 ```
 
-> **Note:** `trajecta_eval.py` currently evaluates `run` attempts with `exact_text/v1` (`output == expected`) and uses subprocess adapters for `judge`. The `plugins/`, `components/`, and `dataset_interface.py` modules provide the typed contract and domain evaluator implementations for extending beyond exact text matching.
+* **Math (`mathematics` / `math`):** Checks exact numeric answers via `MathNumericEvaluator` and feeds reasoning to the LLM judge when needed (`math_judge_policy`: `if_needed`, `always`, or `never`).
+* **Objective (`objective` / `reasoning`):** Combines deterministic normalized exact match (`BBHExactEvaluator`) with reasoning conclusion extraction and LLM judge verification.
+* **Coding (`coding` / `code`):** Runs tests inside the isolated Docker sandbox (`Dockerfile` / `DockerCodingExecutor`), refusing host execution if the container is unavailable.
+* **Exact I/O (`require_exact_io: true`):** Enforces strict deterministic `ExactTextEvaluator` with no LLM judge override (including math or code tasks requiring exact input/output sequences).
+* **All Other Tasks:** Evaluated in hybrid mode (deterministic baseline + LLM judge weighted by `evaluation.hybrid_weights`).
 
 ---
 
@@ -163,13 +172,16 @@ flowchart TD
 
 | Path | Purpose |
 | :--- | :--- |
+| [trajecta.config.json](trajecta.config.json) | Central configuration for DB path, repetition bounds, Docker sandbox, evaluation routing, benchmark sources, and CI gate defaults. |
+| [config.py](config.py) | Config loader, deep-merge defaults, and `init` scaffolding for `trajecta.config.json` and `Dockerfile`. |
+| [Dockerfile](Dockerfile) | Non-root Python 3.10 slim sandbox container launched on `init` for isolated coding evaluation. |
 | [trajecta_eval.py](trajecta_eval.py) | Main SQLite-backed CLI (`init`, `import-dataset`, `run`, `report`, `compare`, `dashboard`, `judge`, `register-benchmark`, `benchmarks`, `trajectory`). |
-| [initialize_benchmarks.py](initialize_benchmarks.py) | Downloads, normalizes, SHA-256 hashes, and imports GSM8K (100), HumanEval (164), and BBH (100) into `benchmarks/`. |
+| [initialize_benchmarks.py](initialize_benchmarks.py) | Downloads, normalizes, SHA-256 hashes, and registers benchmark sources configured in `trajecta.config.json`. |
 | [dataset_interface.py](dataset_interface.py) | `DatasetRecord`, `EvaluationDataset` ABC, and `JsonlDataset` adapter. |
-| [ci_gate.py](ci_gate.py) | CI regression gate consuming a `compare` JSON file and enforcing `--max-regression`. |
-| [plugins/](plugins/) | `Evaluator` protocol (`base.py`), registry (`registry.py`), and evaluators (`math_numeric.py`, `bbh.py`, `humaneval.py`). |
-| [components/](components/) | `ExecutionComponent` and `EvaluatorComponent` protocols (`protocol.py`) and domain boundaries (`coding.py`, `math.py`, `reasoning.py`). |
-| [tests/test_plugins.py](tests/test_plugins.py) | Unit tests for the built-in evaluator plugins. |
+| [ci_gate.py](ci_gate.py) | CI regression gate consuming a `compare` JSON file and enforcing `--max-regression` and `--max-failure-rate-increase`. |
+| [plugins/](plugins/) | `Evaluator` protocol (`base.py`), registry (`registry.py`), and evaluators (`math_numeric.py`, `bbh.py`, `humaneval.py`, `exact_text.py`). |
+| [components/](components/) | `EvaluationRouter` (`router.py`), `DockerCodingExecutor` (`docker_sandbox.py`), hybrid helpers (`hybrid.py`), and domain evaluators (`coding.py`, `math.py`, `reasoning.py`). |
+| [tests/](tests/) | Unit and end-to-end tests covering plugins, connectors, routing, Docker lifecycle, CLI, and CI gating. |
 
 ---
 
@@ -223,12 +235,15 @@ Each non-empty line in an imported `.jsonl` file accepts:
 
 Requires **Python 3.10+** (no third-party packages required).
 
-### 1. Initialize the database or load public benchmarks
+### 1. Initialize the config, Dockerfile, sandbox container, and database
 ```bash
-# Option A: Create an empty SQLite store at .trajecta/evaluations.sqlite3
+# Option A: Create/load trajecta.config.json, Dockerfile, launch Docker sandbox, and init SQLite DB
 python trajecta_eval.py init
 
-# Option B: Fetch, normalize, hash, and register GSM8K, HumanEval, and BBH
+# (Add --skip-docker if running without Docker daemon)
+python trajecta_eval.py init --skip-docker
+
+# Option B: Fetch, normalize, hash, and register benchmarks from trajecta.config.json
 python initialize_benchmarks.py
 ```
 

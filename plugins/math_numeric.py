@@ -17,10 +17,36 @@ class MathNumericEvaluator:
                 return Decimal(left) / Decimal(right)
             return Decimal(token)
         except (InvalidOperation, ZeroDivisionError): return None
+    def _has_reasoning(self, text: str) -> bool:
+        stripped = self._number.sub("", text.replace("$", "")).strip()
+        return len(stripped) > 0
+
     def evaluate(self, task, output):
         expected = self._value(task["reference_answer"])
         actual = self._value(output)
-        if expected is None: return EvaluationResult(None, None, "reference has no parseable numeric answer", {})
-        if actual is None: return EvaluationResult(0.0, False, "output has no parseable numeric answer", {})
+        reasoning_present = self._has_reasoning(output)
+        if expected is None:
+            return EvaluationResult(
+                None,
+                None,
+                "reference has no parseable numeric answer",
+                {"reasoning_present": reasoning_present},
+            )
+        if actual is None:
+            return EvaluationResult(
+                0.0,
+                False,
+                "output has no parseable numeric answer",
+                {"reasoning_present": reasoning_present},
+            )
         passed = actual == expected
-        return EvaluationResult(float(passed), passed, "numeric values compared exactly", {"expected":str(expected),"actual":str(actual)})
+        return EvaluationResult(
+            float(passed),
+            passed,
+            "numeric values compared exactly",
+            {
+                "expected": str(expected),
+                "actual": str(actual),
+                "reasoning_present": reasoning_present,
+            },
+        )

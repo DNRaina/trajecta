@@ -64,11 +64,13 @@ class JsonlDataset(EvaluationDataset):
             reference = raw.get("reference_answer", raw.get("expected"))
             category = raw.get("category", "unspecified")
             metadata = raw.get("metadata", {})
-            if not all(isinstance(value, str) and value for value in (task_id, category, raw.get("input"), reference)):
+            if not all(isinstance(value, str) and value for value in (task_id, category, raw.get("input"))) or not isinstance(reference, str):
                 raise ValueError(f"line {number}: task_id, category, input, and reference_answer are required strings")
             if not isinstance(metadata, dict) or task_id in records:
                 raise ValueError(f"line {number}: invalid metadata or duplicate task_id")
             records[task_id] = DatasetRecord(task_id, category, raw["input"], reference, metadata)
+        if not records:
+            raise ValueError("dataset contains no JSONL records")
         self._records = records
         return records
 
