@@ -2,13 +2,34 @@
 
 **Reproducible local dataset evaluation, trajectory tracking, and regression gating for command-line agents.**
 
-Trajecta is a zero-dependency Python (standard library + SQLite) evaluation harness. It treats both agents and LLM judges as isolated subprocesses communicating via JSON over `stdin`/`stdout`, content-hashes datasets and adapter configs with SHA-256, enforces multi-repetition runs (`10–50` repetitions) to measure variance, and tracks per-attempt failure transitions across experiments.
+Trajecta is built as a zero-dependency (`Python >=3.10` stdlib + SQLite) systems harness around four core invariants: **process/container isolation**, **content-addressed provenance**, **combinatorial reliability estimation**, and **deterministic CI failure reproduction**.
+
+---
+
+## Systems Engineering Architecture
+
+### 1. Process & Sandbox Isolation Boundaries
+* **Subprocess JSON IPC (`trajecta_eval.py:invoke`):** Agents and judges execute as isolated child OS processes (`subprocess.run`) receiving canonical single-line JSON on `stdin` and emitting structured JSON on `stdout`, with `os.environ` overlays per adapter.
+* **Per-Task Timeouts & Clean-Stderr Assertions:** Every attempt measures wall-clock duration with `time.perf_counter()`, honors per-case `metadata.timeout_seconds` overrides, persists raw `exit_code`, `stdin_json`, `stdout_text`, and `stderr_text`, and fails the attempt under `--strict-stderr` if `stderr` is non-empty even when `exit_code == 0` and `stdout` is valid JSON.
+* **Fail-Closed Container Execution (`components/docker_sandbox.py`):** Coding evaluations never fall back to host `exec()`. `HumanEvalHarnessEvaluator` requires an `ExecutionComponent` (`DockerCodingExecutor`) backed by a non-root container (`Dockerfile`) launched with `--network none`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, memory/CPU cgroup limits (`512m` / `1.0` CPU), and per-exec timeouts. If the container is unavailable, execution fails closed (`score=None, passed=None`).
+
+### 2. Content-Addressed Provenance & Relational Store
+* **Canonical Hashing:** `canon()` (`sort_keys=True, separators=(",", ":")`) produces deterministic byte representations hashed via SHA-256 into `dataset_sha256`, `adapter_sha256`, and `judge_sha256`, alongside `source_sha256` and `normalized_sha256` in `benchmarks/manifest.json`.
+* **Immutable Snapshots & Git Tagging:** Each `run` pins an immutable row in `dataset_snapshots` and captures `git rev-parse --short HEAD`, `git rev-parse --abbrev-ref HEAD`, and `git status --porcelain` (`git_commit`, `git_branch`, `git_dirty`) in SQLite (`PRAGMA foreign_keys = ON`, `ON DELETE CASCADE`, with additive `PRAGMA table_info` schema migrations).
+* **Pairing Invariant:** `compare` and `diff` refuse to pair two runs unless both `suite` and `dataset_sha256` match, aligning attempts on `(repetition, case_id)`.
+
+### 3. Statistical Reliability & Failure-Mode Taxonomy
+* **Combinatorial Estimators (`metrics.py`):** Across $n$ repetitions and $c$ passes per task, Trajecta computes exact unbiased $\text{pass@}k = 1 - \frac{\binom{n-c}{k}}{\binom{n}{k}}$ (capability) and $\text{pass}^k = \frac{\binom{c}{k}}{\binom{n}{k}}$ (consistency), flags tasks inside the $0.40 \le c/n \le 0.60$ flakiness band, and computes linear-interpolated `p50` / `p95` latency percentiles.
+* **Failure Transition Matrix:** Attempts classify into `passed`, `incorrect_answer`, `timeout`, `dirty_stderr`, `adapter_crash`, `invalid_adapter_response`, `adapter_not_found`, `adapter_error`, or `missing`, producing `before -> after` transition counts and `PASS -> FAIL` / `FAIL -> PASS` diffs with exact reproducible `stdin` payloads.
+
+### 4. Zero-Dependency Execution & CI Surface
+* **Stdlib-Only Stack:** CLI orchestration, `urllib.request` multi-provider LLM judging (`llm_judge.py`: OpenAI-compatible, Gemini, Anthropic), self-contained `.html` trace rendering (`html_report.py`), and `ci_gate.py` exit codes (`0` pass, `1` score/failure-rate/p95-latency gate failed, `2` invalid/non-comparable input) require zero third-party packages.
 
 ---
 
 ## System Design
 
-Trajecta separates **dataset ingestion**, **agent execution**, **post-hoc judging**, and **pairwise comparison / CI gating** around a central SQLite store (`.trajecta/evaluations.sqlite3`).
+Trajecta separates **dataset ingestion**, **isolated agent execution**, **hybrid/post-hoc judging**, and **pairwise comparison / CI gating** around a central SQLite store (`.trajecta/evaluations.sqlite3`).
 
 ### End-to-End Architecture & Data Flow
 
@@ -96,7 +117,7 @@ erDiagram
         TEXT cases_json
         TEXT created_at
     }
-        runs {
+    runs {
         TEXT run_id PK
         TEXT suite FK
         TEXT adapter_json
