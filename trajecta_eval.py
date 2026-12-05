@@ -352,14 +352,23 @@ def _build_judge_fn(judge_adapter: dict[str, Any], run_id: str, repetition: list
     return _judge
 
 
-def _resolve_judge_path(args: argparse.Namespace, config: dict[str, Any]) -> Path | None:
-    if getattr(args, "judge", None) is not None:
-        return args.judge
-    raw = (config.get("judge") or {}).get("adapter")
-    if not raw:
+def _resolve_judge_adapter(args: argparse.Namespace, config: dict[str, Any], default_timeout: float) -> dict[str, Any] | None:
+    judge_cfg = config.get("judge") or {}
+    spec = getattr(args, "judge", None)
+    if spec is None:
+        spec = judge_cfg.get("adapter")
+    if not spec:
         return None
+    spec_str = str(spec)
     config_path: Path = getattr(args, "config", DEFAULT_CONFIG_PATH)
-    return resolve_path(raw, config_path.parent)
+    if spec_str.lower() == "builtin":
+        judge_script = Path(__file__).resolve().parent / "llm_judge.py"
+        return {
+            "command": [sys.executable, str(judge_script), "--config", str(config_path)],
+            "timeout_seconds": float(judge_cfg.get("timeout_seconds", default_timeout)),
+            "environment": {},
+        }
+    return load_adapter(resolve_path(spec_str, config_path.parent), default_timeout)
 
 
 def command_init(args: argparse.Namespace) -> None:
@@ -455,7 +464,7 @@ def _do_run(
     repetitions: int | None = None,
     seed: int | None = None,
     run_id: str | None = None,
-    judge_path: Path | None = None,
+    judge_adapter: dict[str, Any] | None = None,
     strict_stderr: bool = False,
     fail_fast: bool = False,
 ) -> tuple[bool, str, dict[str, Any]]:
@@ -478,7 +487,6 @@ def _do_run(
     )
     require_zero_exit = bool(adapter.get("require_zero_exit", adapter_cfg.get("require_zero_exit", True)))
 
-    judge_adapter = load_adapter(judge_path, default_timeout) if judge_path is not None else None
     judge_hash = sha(judge_adapter) if judge_adapter is not None else None
 
     git_meta = capture_git_metadata(config_path.parent if config_path.parent.exists() else None)
@@ -633,6 +641,8 @@ def _do_run(
 def command_run(args: argparse.Namespace) -> None:
     config = load_config(args.config)
     db_path = resolve_db_path(args, config)
+    default_timeout = float(config.get("adapter", {}).get("default_timeout_seconds", 60))
+    judge_adapter = _resolve_judge_adapter(args, config, default_timeout)
     ok, run_id, report = _do_run(
         config=config,
         config_path=args.config,
@@ -642,7 +652,7 @@ def command_run(args: argparse.Namespace) -> None:
         repetitions=args.repetitions,
         seed=args.seed,
         run_id=args.run_id,
-        judge_path=_resolve_judge_path(args, config),
+        judge_adapter=judge_adapter,
         strict_stderr=bool(getattr(args, "strict_stderr", False)),
         fail_fast=bool(args.fail_fast),
     )
@@ -1023,7 +1033,8 @@ def command_ci(args: argparse.Namespace) -> None:
     if args.dataset is not None:
         _do_import(db_path, args.suite, args.dataset, replace=True)
 
-    judge_path = _resolve_judge_path(args, config)
+    default_timeout = float(config.get("adapter", {}).get("default_timeout_seconds", 60))
+    judge_adapter = _resolve_judge_adapter(args, config, default_timeout)
     baseline_id = args.baseline_run_id or f"ci-base-{uuid.uuid4().hex[:8]}"
     candidate_id = args.candidate_run_id or f"ci-cand-{uuid.uuid4().hex[:8]}"
 
@@ -1038,7 +1049,7 @@ def command_ci(args: argparse.Namespace) -> None:
             repetitions=args.repetitions,
             seed=args.seed,
             run_id=baseline_id,
-            judge_path=judge_path,
+            judge_adapter=judge_adapter,
             strict_stderr=bool(args.strict_stderr),
             fail_fast=bool(args.fail_fast),
         )
@@ -1054,7 +1065,7 @@ def command_ci(args: argparse.Namespace) -> None:
         repetitions=args.repetitions,
         seed=args.seed,
         run_id=candidate_id,
-        judge_path=judge_path,
+        judge_adapter=judge_adapter,
         strict_stderr=bool(args.strict_stderr),
         fail_fast=bool(args.fail_fast),
     )
@@ -1196,10 +1207,9 @@ def command_trajectory(args: argparse.Namespace) -> None:
 def command_judge(args: argparse.Namespace) -> None:
     config = load_config(args.config)
     default_timeout = float(config.get("adapter", {}).get("default_timeout_seconds", 60))
-    judge_path = _resolve_judge_path(args, config)
-    if judge_path is None:
-        fail("no --judge adapter provided and judge.adapter is not configured")
-    judge = load_adapter(judge_path, default_timeout)
+    judge = _resolve_judge_adapter(args, config, default_timeout)
+    if judge is None:
+        fail("no --judge adapter provided (pass --judge builtin or path, or set judge.adapter in config)")
 
     db_path = resolve_db_path(args, config)
     with db(db_path) as conn:
@@ -1273,7 +1283,7 @@ def parser() -> argparse.ArgumentParser:
     x.add_argument("--repetitions", type=int, default=None)
     x.add_argument("--seed", type=int, default=None)
     x.add_argument("--run-id")
-    x.add_argument("--judge", type=Path, default=None, help="optional LLM judge adapter for hybrid/reasoning scoring")
+    x.add_argument("--judge", default=None, help="optional LLM judge ('builtin' or adapter JSON path)")
     x.add_argument("--strict-stderr", action="store_true", help="fail attempts that write to stderr even if exit code is 0")
     x.add_argument("--fail-fast", action="store_true")
     x.set_defaults(handler=command_run)
@@ -1303,7 +1313,7 @@ def parser() -> argparse.ArgumentParser:
 
     x = sub.add_parser("judge", help="score existing run outputs with a command-based LLM judge")
     x.add_argument("--run-id", required=True)
-    x.add_argument("--judge", type=Path, default=None)
+    x.add_argument("--judge", default=None, help="judge adapter JSON path or 'builtin'")
     x.set_defaults(handler=command_judge)
 
     x = sub.add_parser("register-benchmark", help="register a suite with explicit access visibility")
@@ -1346,7 +1356,7 @@ def parser() -> argparse.ArgumentParser:
     x.add_argument("--candidate-run-id", default=None)
     x.add_argument("--repetitions", type=int, default=None)
     x.add_argument("--seed", type=int, default=None)
-    x.add_argument("--judge", type=Path, default=None)
+    x.add_argument("--judge", default=None, help="judge adapter JSON path or 'builtin'")
     x.add_argument("--strict-stderr", action="store_true")
     x.add_argument("--fail-fast", action="store_true")
     x.add_argument("--skip-docker", action="store_true")

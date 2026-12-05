@@ -182,6 +182,7 @@ flowchart TD
 | [AGENTS.md](AGENTS.md) | Concise machine-friendly specification & setup playbook for AI coding agents. |
 | [.github/workflows/trajecta-eval.yml](.github/workflows/trajecta-eval.yml) | Ready-to-run GitHub Actions workflow uploading HTML reports as build artifacts. |
 | [trajecta.py](trajecta.py) / [pyproject.toml](pyproject.toml) | Convenience CLI entrypoint (`python trajecta.py ...` or `pip install -e .` for `trajecta`). |
+| [llm_judge.py](llm_judge.py) | Built-in zero-dependency LLM judge supporting OpenAI-compatible, Gemini, and Anthropic APIs (`--judge builtin`). |
 | [ci_templates.py](ci_templates.py) | Machine-readable capability manifest (`describe`) and CI/CD pipeline generators (`setup-ci`). |
 | [trajecta.config.json](trajecta.config.json) | Central configuration for DB path, repetition bounds, Docker sandbox, evaluation routing, stability/flakiness bands, benchmark sources, and CI gate defaults. |
 | [config.py](config.py) | Config loader, deep-merge defaults, and `init` scaffolding for `trajecta.config.json`, `Dockerfile`, and `examples/` mock agent. |
@@ -294,10 +295,22 @@ python trajecta.py trajectory --run-id baseline-v1
 python trajecta.py dashboard --output reports/dashboard.html
 ```
 
-### 5. Post-hoc LLM judging
+### 5. LLM Judging (Built-In `--judge builtin` or Custom Judge)
+Trajecta includes a built-in, zero-dependency HTTP LLM judge ([llm_judge.py](llm_judge.py)) supporting **OpenAI-compatible**, **Google Gemini**, and **Anthropic** endpoints via environment variables (`TRAJECTA_JUDGE_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, or `ANTHROPIC_API_KEY`):
+
 ```bash
-python trajecta.py judge --run-id baseline-v1 --judge path/to/judge_adapter.json
+# Configure provider/model in trajecta.config.json (default: openai / gpt-4o-mini) or env vars:
+#   TRAJECTA_JUDGE_PROVIDER=openai|gemini|anthropic
+#   TRAJECTA_JUDGE_MODEL=gpt-4o-mini
+#   TRAJECTA_JUDGE_API_KEY=...
+
+# Inline hybrid judging during a run:
+python trajecta.py run --suite my_suite --adapter path/to/adapter.json --judge builtin
+
+# Or post-hoc judging on an existing run:
+python trajecta.py judge --run-id baseline-v1 --judge builtin
 ```
+You can also pass `--judge examples/llm_judge.json` or any custom judge adapter JSON.
 
 ### 6. Side-by-side diff & CI regression gate (score, failure rate, p95 latency)
 ```bash

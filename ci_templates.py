@@ -35,6 +35,9 @@ def build_agent_manifest(config: dict[str, Any]) -> dict[str, Any]:
                 "stdout_json": {"required": {"output": "string"}, "optional": "any metadata keys"},
             },
             "judge_wire_protocol": {
+                "builtin_flag": "--judge builtin (or judge.adapter='builtin' in trajecta.config.json)",
+                "supported_providers": ["openai", "gemini", "anthropic"],
+                "api_key_env_vars": ["TRAJECTA_JUDGE_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "ANTHROPIC_API_KEY"],
                 "stdin_json_line": ["run_id", "repetition", "case_id", "input", "output", "expected", "category"],
                 "stdout_json": {"required": {"output": "string", "score": "number in [0, 1]"}},
             },

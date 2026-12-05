@@ -41,8 +41,10 @@ python trajecta.py describe
    `{"case_id": "...", "input": "...", "metadata": {...}, "run_id": "...", "repetition": 0, "seed": 0}`
 3. **Agent `stdout` (JSON object):**
    `{"output": "..."}` (any additional keys are stored in `response_metadata_json`).
-4. **Judge `stdout` (JSON object):**
-   `{"output": "rationale", "score": 0.0}` (`score` must be numeric in `[0, 1]`).
+4. **Built-in LLM Judge (`--judge builtin` or `examples/llm_judge.json`):**
+   - Uses [llm_judge.py](llm_judge.py) (zero-dependency `urllib.request`) supporting `openai` (any OpenAI-compatible endpoint), `gemini`, and `anthropic`.
+   - Reads credentials from `TRAJECTA_JUDGE_API_KEY` or provider env vars (`OPENAI_API_KEY`, `GEMINI_API_KEY`, `ANTHROPIC_API_KEY`), configured via `trajecta.config.json` (`judge.provider`, `judge.model`, `judge.base_url`) or `TRAJECTA_JUDGE_*` env overrides.
+   - Custom judge `stdout` JSON contract: `{"output": "rationale", "score": 0.0}` (`score` must be numeric in `[0, 1]`).
 5. **Dataset JSONL line:**
    `{"task_id": "...", "category": "mathematics|objective|coding|...", "input": "...", "reference_answer": "...", "metadata": {}}`
    - Set `"require_exact_io": true` in `metadata` for tasks requiring exact input/output sequences (deterministic only, no judge).

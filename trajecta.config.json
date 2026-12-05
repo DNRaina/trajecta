@@ -25,7 +25,13 @@
     "require_docker": false
   },
   "judge": {
-    "adapter": null
+    "adapter": null,
+    "provider": "openai",
+    "model": "gpt-4o-mini",
+    "base_url": "https://api.openai.com/v1",
+    "api_key_env": "OPENAI_API_KEY",
+    "temperature": 0.0,
+    "timeout_seconds": 30
   },
   "evaluation": {
     "default_evaluator": "bbh_exact",

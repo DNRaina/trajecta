@@ -81,6 +81,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "judge": {
         "adapter": None,
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "base_url": "https://api.openai.com/v1",
+        "api_key_env": "OPENAI_API_KEY",
+        "temperature": 0.0,
+        "timeout_seconds": 30,
     },
     "evaluation": {
         "default_evaluator": "bbh_exact",
@@ -240,6 +246,16 @@ def ensure_project_files(
             adapter_cfg["command"] = [sys.executable, str(mock_agent_path)]
             mock_adapter_path.write_text(json.dumps(adapter_cfg, indent=2) + "\n", encoding="utf-8")
             examples_created.append(str(mock_adapter_path))
+        llm_judge_adapter_path = base_dir / "examples" / "llm_judge.json"
+        if overwrite or not llm_judge_adapter_path.exists():
+            judge_script = Path(__file__).resolve().parent / "llm_judge.py"
+            judge_adapter_cfg = {
+                "command": [sys.executable, str(judge_script), "--config", str(cfg_path)],
+                "timeout_seconds": int(config.get("judge", {}).get("timeout_seconds", 30)),
+                "environment": {},
+            }
+            llm_judge_adapter_path.write_text(json.dumps(judge_adapter_cfg, indent=2) + "\n", encoding="utf-8")
+            examples_created.append(str(llm_judge_adapter_path))
 
     return {
         "config": config,
